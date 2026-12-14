@@ -41,11 +41,15 @@ from dict import (
     MED_CLOUD_GENUS,
     PAST_WEATHER_W,
     PRESENT_WEATHER_WW,
+    CLOUD_ELEVATION_ANGLE_EC,
+    CLOUD_TRUE_DIRECTION_DA,
 )
 from metar import convert_synop_to_metar_peraturan, get_safe_metar_iso_timestamp
 from weather_utils import (
     apply_sky_condition_rules,
+    compute_psychrometric_rh,
     derive_dew_point,
+    get_cached_sidebar_forecast,
     normalize_visibility_meters,
     parse_metar_cloud_layers,
 )
@@ -75,68 +79,31 @@ OBSERVER_ROSTER = {
 }
 
 st.set_page_config(
-    page_title="BMKG WAGB (96655) - Muara Teweh",
+    page_title="BMKG WAGB (96595) - Muara Teweh",
     page_icon="🌤️",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
 # --- CSS INJECTION ---
-st.markdown(
-    """
-    <style>
-    h1, h2, h3, h4 {
-        font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
-        font-weight: 600;
-        letter-spacing: -0.3px;
-    }
-    [data-testid="stMetricValue"] {
-        font-size: 1.35rem !important;
-        font-weight: 700 !important;
-    }
-    [data-testid="stMetricLabel"] {
-        font-size: 0.82rem !important;
-        text-transform: uppercase;
-        letter-spacing: 0.5px;
-    }
-    [data-testid="stSidebar"] [data-testid="stMetricValue"] {
-        font-size: 1.12rem !important;
-    }
-    [data-testid="stSidebar"] [data-testid="stMetricDelta"] {
-        font-size: 0.78rem !important;
-    }
-    [data-testid="stSidebar"] [data-testid="stMetricLabel"] {
-        font-size: 0.8rem !important;
-    }
-    .stTabs [data-baseweb="tab-list"] {
-        gap: 8px;
-    }
-    .stTabs [data-baseweb="tab"] {
-        padding: 8px 16px;
-        border-radius: 6px;
-        font-weight: 500;
-    }
-    </style>
-""",
-    unsafe_allow_html=True,
-)
+css_path = os.path.join(os.path.dirname(__file__), "style.css")
+if os.path.exists(css_path):
+  with open(css_path, encoding="utf-8") as f:
+    st.markdown(f"<style>{f.read()}</style>", unsafe_allow_html=True)
 
 # --- SIDEBAR: AUTHORIZATION ---
 st.sidebar.header("Station Authorization")
 
-# 1. Inisialisasi token dari penyimpanan lokal jika session_state masih kosong
 if "bearer_token" not in st.session_state or not st.session_state["bearer_token"]:
   cached_token, cached_cookie = load_stored_tokens()
   st.session_state["bearer_token"] = cached_token
   st.session_state["cf_clearance"] = cached_cookie
 
-# 2. Definisikan input username & password
 st_user = st.sidebar.text_input("BMKG Username", value=DEFAULT_USER)
 st_pass = st.sidebar.text_input(
     "BMKG Password", value=DEFAULT_PASS, type="password"
 )
 
-# 3. Indikator status sesi
 token_aktif = st.session_state.get("bearer_token", "")
 if token_aktif and not is_jwt_expired(token_aktif):
   st.sidebar.success("🟢 Sesi Aktif (Tersimpan Lokal)")
@@ -146,7 +113,7 @@ else:
 col_auth1, col_auth2 = st.sidebar.columns(2)
 
 with col_auth1:
-  if st.button("🔄 Validasi", use_container_width=True):
+  if st.button("🔄 Validasi", width="stretch"):
     with st.sidebar.status("Memeriksa sesi...", expanded=True) as status:
       try:
         t, c = get_bmkg_credentials(
@@ -160,7 +127,7 @@ with col_auth1:
         status.update(label=f"Gagal: {e}", state="error")
 
 with col_auth2:
-  if st.button("🔑 Login Baru", use_container_width=True):
+  if st.button("🔑 Login Baru", width="stretch"):
     with st.sidebar.status("Login ulang BMKGSoft...", expanded=True) as status:
       try:
         t, c = get_bmkg_credentials(
@@ -193,11 +160,8 @@ with st.sidebar:
   )
 
   try:
-    raw_weather = fetch_hybrid_ensemble_forecast(STATION_LAT, STATION_LON)
-    if raw_weather:
-      df_fc = parse_ensemble_hourly_table(raw_weather)
-      current_obs = get_current_synoptic_target(df_fc)
-
+    current_obs = get_cached_sidebar_forecast(STATION_LAT, STATION_LON)
+    if current_obs:
       col_m1, col_m2 = st.columns(2)
       col_m1.metric("Suhu (TT)", f"{current_obs['tt_c']} °C")
       col_m2.metric("Kelembapan", f"{int(round(current_obs['rh_pc']))} %")
@@ -238,397 +202,517 @@ tab_input, tab_autopilot, tab_evap, tab_db_reports = st.tabs([
 # TAB 1: Input Manual (ME-48 / SYNOP)
 # ==============================================================================
 with tab_input:
-  # --- SECTION 1: METADATA ---
-  st.subheader("1. Date, Time & Observer (UTC)")
-  col_t1, col_t2, col_t3 = st.columns(3)
-  with col_t1:
-    obs_date = st.date_input(
-        "Tanggal Pengamatan", value=datetime.now(timezone.utc).date()
-    )
-  with col_t2:
-    utc_hours = [f"{h:02d}:00" for h in range(24)]
-    obs_hour = st.selectbox(
-        "Jam Pengamatan (UTC)",
-        options=utc_hours,
-        index=datetime.now(timezone.utc).hour,
-    )
-  with col_t3:
-    selected_observer = st.selectbox(
-        "Pengamat", options=list(OBSERVER_ROSTER.keys())
-    )
-    raw_id = OBSERVER_ROSTER[selected_observer]
-    observer_id = (
-        st.number_input("Observer ID", value=None, step=1)
-        if raw_id is None
-        else raw_id
-    )
-
-  # --- SECTION 2: WIND, WEATHER, PRESSURE & TEMPERATURE ---
-  st.subheader("2. Angin, Cuaca, Tekanan & Suhu")
-  col_angin, col_cuaca, col_tekanan, col_suhu = st.columns(4)
-
-  with col_angin:
-    st.markdown("`ANGIN`")
-    wind_indicator_iw = st.selectbox(
-        "Pengenal Data Angin (iw)", options=[4, 1, 0, 3], index=0
-    )
-    wind_dir = st.number_input(
-        "Arah Angin (derajat)", min_value=0, max_value=360, value=None
-    )
-    wind_speed = st.number_input(
-        "Kecepatan Angin (knot)", min_value=0, value=None
-    )
-    visibility = st.number_input(
-        "Jarak Pandang Mendatar (km)", min_value=0.0, value=None, format="%.1f"
-    )
-
-  with col_cuaca:
-    st.markdown("`CUACA`")
-    st.text_input("Pengenal Cuaca (ix)", value="1 (Otomatis)", disabled=True)
-    ww = st.selectbox(
-        "Cuaca Saat Pengamatan (ww)",
-        options=list(PRESENT_WEATHER_WW.keys()),
-        format_func=lambda x: PRESENT_WEATHER_WW.get(x, ""),
-    )
-    w1 = st.selectbox(
-        "Cuaca Yang Lalu 1 (W1)",
-        options=list(PAST_WEATHER_W.keys()),
-        format_func=lambda x: PAST_WEATHER_W.get(x, ""),
-        index=0,
-        help="Fenomena cuaca paling signifikan (W1 ≥ W2)",
-    )
-    w2 = st.selectbox(
-        "Cuaca Yang Lalu 2 (W2)",
-        options=list(PAST_WEATHER_W.keys()),
-        format_func=lambda x: PAST_WEATHER_W.get(x, ""),
-        index=0,
-    )
-
-  with col_tekanan:
-    st.markdown("`TEKANAN`")
-    st.caption("🔵 Barometer Digital")
-    qff = st.number_input("Tekanan QFF (mb)", value=None, format="%.1f")
-    qfe = st.number_input("Tekanan QFE (mb)", value=None, format="%.1f")
-
-  with col_suhu:
-    st.markdown("`SUHU`")
-    temp_dry = st.number_input(
-        "Suhu Bola Kering (°C)", value=None, format="%.1f"
-    )
-    temp_wet = st.number_input(
-        "Suhu Bola Basah (°C)", value=None, format="%.1f"
-    )
-    temp_max = st.number_input(
-        "Suhu Maksimum (°C)", value=None, placeholder="Opsional"
-    )
-    temp_min = st.number_input(
-        "Suhu Minimum (°C)", value=None, placeholder="Opsional"
-    )
-
-  # --- SECTION 3: CLOUDS & PRECIPITATION ---
-  st.subheader("3. Weather & Detailed Cloud Observation")
-  col_top1, col_top2, col_top3 = st.columns(3)
-  with col_top1:
-    cloud_cover_oktas_m = st.selectbox(
-        "Tutupan Awan Total (oktas)",
-        options=list(CLOUD_COVER_OKTAS.keys()),
-        format_func=lambda x: CLOUD_COVER_OKTAS.get(x, ""),
-    )
-  with col_top2:
-    rainfall_last_mm = st.number_input(
-        "Curah Hujan (mm)", min_value=0.0, value=None, step=0.1
-    )
-  with col_top3:
-    cloud_vertical_vis = st.number_input(
-        "Jarak Pandang Vertikal (m)", min_value=0, value=None
-    )
-
-  st.markdown("---")
-  col_low, col_med, col_high = st.columns(3)
-
-  # Low Clouds
-  with col_low:
-    st.markdown("### ☁️ AWAN RENDAH")
-    cloud_low_type_cl = st.selectbox(
-        "CL",
-        options=list(CLOUD_LOW_TYPE_CL.keys()),
-        format_func=lambda x: CLOUD_LOW_TYPE_CL.get(x, ""),
-    )
-    cloud_low_cover_oktas = st.selectbox(
-        "NCL",
-        options=list(LAYER_OKTAS.keys()),
-        format_func=lambda x: LAYER_OKTAS.get(x, ""),
-    )
-
-    st.caption("Layer 1 (Utama)")
-    cloud_low_type_1 = st.selectbox(
-        "Jenis CL (1)",
-        options=list(LOW_CLOUD_GENUS.keys()),
-        format_func=lambda x: LOW_CLOUD_GENUS.get(x, ""),
-    )
-    cloud_low_cover_1 = st.selectbox(
-        "Jumlah CL (1)",
-        options=list(LAYER_OKTAS.keys()),
-        format_func=lambda x: LAYER_OKTAS.get(x, ""),
-    )
-    cloud_low_base_1 = st.number_input("Tinggi Dasar CL (m) 1", value=None)
-    cloud_low_peak_1 = st.number_input("Tinggi Puncak CL (m) 1", value=None)
-    cloud_low_dir_1 = st.selectbox(
-        "Arah Gerak CL (1)",
-        options=list(CLOUD_DIRECTION.keys()),
-        format_func=lambda x: CLOUD_DIRECTION.get(x, ""),
-    )
-    cloud_elevation_angle_ec_1 = st.number_input("Sudut Elevasi 1", value=None)
-    cloud_low_dir_true_da_1 = st.number_input("Arah Sebenarnya 1", value=None)
-
-    with st.expander("➕ Tambah Layer CL (2)"):
-      cloud_low_type_2 = st.selectbox(
-          "Jenis CL (2)",
-          options=list(LOW_CLOUD_GENUS.keys()),
-          format_func=lambda x: LOW_CLOUD_GENUS.get(x, ""),
+  with st.form("form_input_me48", border=False):
+    # --- SECTION 1: METADATA ---
+    st.subheader("1. Date, Time & Observer (UTC)")
+    col_t1, col_t2, col_t3 = st.columns(3)
+    with col_t1:
+      obs_date = st.date_input(
+          "Tanggal Pengamatan", value=datetime.now(timezone.utc).date()
       )
-      cloud_low_cover_2 = st.selectbox(
-          "Jumlah CL (2)",
+    with col_t2:
+      utc_hours = [f"{h:02d}:00" for h in range(24)]
+      obs_hour = st.selectbox(
+          "Jam Pengamatan (UTC)",
+          options=utc_hours,
+          index=datetime.now(timezone.utc).hour,
+      )
+    with col_t3:
+      selected_observer = st.selectbox(
+          "Pengamat", options=list(OBSERVER_ROSTER.keys())
+      )
+      custom_observer_id = st.number_input(
+          "Custom Observer ID (jika pilih Other)",
+          value=None,
+          step=1,
+          format="%d",
+      )
+
+    # --- SECTION 2: WIND, WEATHER, PRESSURE & TEMPERATURE ---
+    st.subheader("2. Angin, Cuaca, Tekanan & Suhu")
+    col_angin, col_cuaca, col_tekanan, col_suhu = st.columns(4)
+
+    with col_angin:
+      st.markdown("`ANGIN`")
+      wind_indicator_iw = st.selectbox(
+          "Pengenal Data Angin (iw)", options=[4, 1, 0, 3], index=0
+      )
+      wind_dir = st.number_input(
+          "Arah Angin (derajat)",
+          min_value=0,
+          max_value=360,
+          value=None,
+          step=1,
+          format="%d",
+      )
+      wind_speed = st.number_input(
+          "Kecepatan Angin (knot)",
+          min_value=0,
+          value=None,
+          step=1,
+          format="%d",
+      )
+      visibility = st.number_input(
+          "Jarak Pandang Mendatar (km)",
+          min_value=0.0,
+          value=None,
+          format="%.1f",
+      )
+
+    with col_cuaca:
+      st.markdown("`CUACA`")
+      st.text_input("Pengenal Cuaca (ix)", value="(Otomatis)", disabled=True)
+      ww = st.selectbox(
+          "Cuaca Saat Pengamatan (ww)",
+          options=list(PRESENT_WEATHER_WW.keys()),
+          format_func=lambda x: PRESENT_WEATHER_WW.get(x, ""),
+      )
+      w1 = st.selectbox(
+          "Cuaca Yang Lalu 1 (W1)",
+          options=list(PAST_WEATHER_W.keys()),
+          format_func=lambda x: PAST_WEATHER_W.get(x, ""),
+          index=0,
+          help="Fenomena cuaca paling signifikan (W1 ≥ W2)",
+      )
+      w2 = st.selectbox(
+          "Cuaca Yang Lalu 2 (W2)",
+          options=list(PAST_WEATHER_W.keys()),
+          format_func=lambda x: PAST_WEATHER_W.get(x, ""),
+          index=0,
+      )
+
+    with col_tekanan:
+      st.markdown("`TEKANAN`")
+      st.caption("🔵 Barometer Digital")
+      qff = st.number_input("Tekanan QFF (mb)", value=None, format="%.1f")
+      qfe = st.number_input("Tekanan QFE (mb)", value=None, format="%.1f")
+
+    with col_suhu:
+      st.markdown("`SUHU`")
+      temp_dry = st.number_input(
+          "Suhu Bola Kering (°C)", value=None, format="%.1f"
+      )
+      temp_wet = st.number_input(
+          "Suhu Bola Basah (°C)", value=None, format="%.1f"
+      )
+      temp_max = st.number_input(
+          "Suhu Maksimum (°C)", value=None, format="%.1f", placeholder="Opsional"
+      )
+      temp_min = st.number_input(
+          "Suhu Minimum (°C)", value=None, format="%.1f", placeholder="Opsional"
+      )
+
+    # --- SECTION 3: CLOUDS & PRECIPITATION ---
+    st.subheader("3. Weather & Detailed Cloud Observation")
+    col_top1, col_top2, col_top3 = st.columns(3)
+    with col_top1:
+      cloud_cover_oktas_m = st.selectbox(
+          "Tutupan Awan Total (oktas)",
+          options=list(CLOUD_COVER_OKTAS.keys()),
+          format_func=lambda x: CLOUD_COVER_OKTAS.get(x, ""),
+      )
+    with col_top2:
+      rainfall_last_mm = st.number_input(
+          "Curah Hujan (mm)", min_value=0.0, value=None, step=0.1, format="%.1f"
+      )
+    with col_top3:
+      cloud_vertical_vis = st.number_input(
+          "Jarak Pandang Vertikal (m)",
+          min_value=0,
+          value=None,
+          step=1,
+          format="%d",
+      )
+
+    st.markdown("---")
+    col_low, col_med, col_high = st.columns(3)
+
+    # Low Clouds (Semua ketinggian awan pakai step=1 dan format="%d" agar bulat tanpa koma)
+    with col_low:
+      st.markdown("### ☁️ AWAN RENDAH")
+      cloud_low_type_cl = st.selectbox(
+          "CL",
+          options=list(CLOUD_LOW_TYPE_CL.keys()),
+          format_func=lambda x: CLOUD_LOW_TYPE_CL.get(x, ""),
+      )
+      cloud_low_cover_oktas = st.selectbox(
+          "NCL",
           options=list(LAYER_OKTAS.keys()),
           format_func=lambda x: LAYER_OKTAS.get(x, ""),
       )
-      cloud_low_base_2 = st.number_input("Tinggi Dasar (m) 2", value=None)
-      cloud_low_peak_2 = st.number_input("Tinggi Puncak (m) 2", value=None)
-      cloud_low_dir_2 = st.selectbox(
-          "Arah Gerak (2)",
+
+      st.caption("Layer 1 (Utama)")
+      cloud_low_type_1 = st.selectbox(
+          "Jenis CL (1)",
+          options=list(LOW_CLOUD_GENUS.keys()),
+          format_func=lambda x: LOW_CLOUD_GENUS.get(x, ""),
+      )
+      cloud_low_cover_1 = st.selectbox(
+          "Jumlah CL (1)",
+          options=list(LAYER_OKTAS.keys()),
+          format_func=lambda x: LAYER_OKTAS.get(x, ""),
+      )
+      cloud_low_base_1 = st.number_input(
+          "Tinggi Dasar CL (m) 1", min_value=0, value=None, step=1, format="%d"
+      )
+      cloud_low_peak_1 = st.number_input(
+          "Tinggi Puncak CL (m) 1", min_value=0, value=None, step=1, format="%d"
+      )
+      cloud_low_dir_1 = st.selectbox(
+          "Arah Gerak CL (1)",
           options=list(CLOUD_DIRECTION.keys()),
           format_func=lambda x: CLOUD_DIRECTION.get(x, ""),
       )
-      cloud_elevation_angle_ec_2 = st.number_input("Sudut Elevasi 2", value=None)
-      cloud_low_dir_true_da_2 = st.number_input("Arah Sebenarnya 2", value=None)
+      cloud_elevation_angle_ec_1 = st.selectbox(
+					"Sudut Elevasi 1",
+					options=list(CLOUD_ELEVATION_ANGLE_EC.keys()),
+					format_func=lambda x: CLOUD_ELEVATION_ANGLE_EC.get(x, ""),
+			)
+      cloud_low_dir_true_da_1 = st.selectbox(
+          "Arah Sebenarnya 1",
+          options=list(CLOUD_TRUE_DIRECTION_DA.keys()),
+          format_func=lambda x: CLOUD_TRUE_DIRECTION_DA.get(x, ""),
+      )
 
-      with st.expander("➕ Tambah Layer CL (3)"):
-        cloud_low_type_3 = st.selectbox(
-            "Jenis CL (3)",
+      with st.expander("➕ Tambah Layer CL (2)"):
+        cloud_low_type_2 = st.selectbox(
+            "Jenis CL (2)",
             options=list(LOW_CLOUD_GENUS.keys()),
             format_func=lambda x: LOW_CLOUD_GENUS.get(x, ""),
         )
-        cloud_low_cover_3 = st.selectbox(
-            "Jumlah CL (3)",
+        cloud_low_cover_2 = st.selectbox(
+            "Jumlah CL (2)",
             options=list(LAYER_OKTAS.keys()),
             format_func=lambda x: LAYER_OKTAS.get(x, ""),
         )
-        cloud_low_base_3 = st.number_input("Tinggi Dasar (m) 3", value=None)
-        cloud_low_dir_3 = st.selectbox(
-            "Arah Gerak (3)",
+        cloud_low_base_2 = st.number_input(
+            "Tinggi Dasar (m) 2", min_value=0, value=None, step=1, format="%d"
+        )
+        cloud_low_peak_2 = st.number_input(
+            "Tinggi Puncak (m) 2", min_value=0, value=None, step=1, format="%d"
+        )
+        cloud_low_dir_2 = st.selectbox(
+            "Arah Gerak (2)",
+            options=list(CLOUD_DIRECTION.keys()),
+            format_func=lambda x: CLOUD_DIRECTION.get(x, ""),
+        )
+        cloud_elevation_angle_ec_2 = st.selectbox(
+            "Sudut Elevasi 2",
+            options=list(CLOUD_ELEVATION_ANGLE_EC.keys()),
+            format_func=lambda x: CLOUD_ELEVATION_ANGLE_EC.get(x, ""),
+        )
+        cloud_low_dir_true_da_2 = st.selectbox(
+            "Arah Sebenarnya 2",
+            options=list(CLOUD_TRUE_DIRECTION_DA.keys()),
+            format_func=lambda x: CLOUD_TRUE_DIRECTION_DA.get(x, ""),
+        )
+
+        with st.expander("➕ Tambah Layer CL (3)"):
+          cloud_low_type_3 = st.selectbox(
+              "Jenis CL (3)",
+              options=list(LOW_CLOUD_GENUS.keys()),
+              format_func=lambda x: LOW_CLOUD_GENUS.get(x, ""),
+          )
+          cloud_low_cover_3 = st.selectbox(
+              "Jumlah CL (3)",
+              options=list(LAYER_OKTAS.keys()),
+              format_func=lambda x: LAYER_OKTAS.get(x, ""),
+          )
+          cloud_low_base_3 = st.number_input(
+              "Tinggi Dasar (m) 3", min_value=0, value=None, step=1, format="%d"
+          )
+          cloud_low_dir_3 = st.selectbox(
+              "Arah Gerak (3)",
+              options=list(CLOUD_DIRECTION.keys()),
+              format_func=lambda x: CLOUD_DIRECTION.get(x, ""),
+          )
+
+    # Medium Clouds
+    with col_med:
+      st.markdown("### ☁️ AWAN MENENGAH")
+      cloud_med_type_cm = st.selectbox(
+          "CM",
+          options=list(CLOUD_MED_TYPE_CM.keys()),
+          format_func=lambda x: CLOUD_MED_TYPE_CM.get(x, ""),
+      )
+      cloud_med_cover_oktas = st.selectbox(
+          "NCM",
+          options=list(LAYER_OKTAS.keys()),
+          format_func=lambda x: LAYER_OKTAS.get(x, ""),
+      )
+
+      st.caption("Layer 1 (Utama)")
+      cloud_med_type_1 = st.selectbox(
+          "Jenis CM (1)",
+          options=list(MED_CLOUD_GENUS.keys()),
+          format_func=lambda x: MED_CLOUD_GENUS.get(x, ""),
+      )
+      cloud_med_cover_1 = st.selectbox(
+          "Jumlah CM (1)",
+          options=list(LAYER_OKTAS.keys()),
+          format_func=lambda x: LAYER_OKTAS.get(x, ""),
+      )
+      cloud_med_base_1 = st.number_input(
+          "Tinggi Dasar CM (m) 1", min_value=0, value=None, step=1, format="%d"
+      )
+      cloud_med_dir_1 = st.selectbox(
+          "Arah Gerak CM (1)",
+          options=list(CLOUD_DIRECTION.keys()),
+          format_func=lambda x: CLOUD_DIRECTION.get(x, ""),
+      )
+
+      with st.expander("➕ Tambah Layer CM (2)"):
+        cloud_med_type_2 = st.selectbox(
+            "Jenis CM (2)",
+            options=list(MED_CLOUD_GENUS.keys()),
+            format_func=lambda x: MED_CLOUD_GENUS.get(x, ""),
+        )
+        cloud_med_cover_2 = st.selectbox(
+            "Jumlah CM (2)",
+            options=list(LAYER_OKTAS.keys()),
+            format_func=lambda x: LAYER_OKTAS.get(x, ""),
+        )
+        cloud_med_base_2 = st.number_input(
+            "Tinggi Dasar CM (m) 2", min_value=0, value=None, step=1, format="%d"
+        )
+        cloud_med_dir_2 = st.selectbox(
+            "Arah Gerak CM (2)",
             options=list(CLOUD_DIRECTION.keys()),
             format_func=lambda x: CLOUD_DIRECTION.get(x, ""),
         )
 
-  # Medium Clouds
-  with col_med:
-    st.markdown("### ☁️ AWAN MENENGAH")
-    cloud_med_type_cm = st.selectbox(
-        "CM",
-        options=list(CLOUD_MED_TYPE_CM.keys()),
-        format_func=lambda x: CLOUD_MED_TYPE_CM.get(x, ""),
-    )
-    cloud_med_cover_oktas = st.selectbox(
-        "NCM",
-        options=list(LAYER_OKTAS.keys()),
-        format_func=lambda x: LAYER_OKTAS.get(x, ""),
-    )
-
-    st.caption("Layer 1 (Utama)")
-    cloud_med_type_1 = st.selectbox(
-        "Jenis CM (1)",
-        options=list(MED_CLOUD_GENUS.keys()),
-        format_func=lambda x: MED_CLOUD_GENUS.get(x, ""),
-    )
-    cloud_med_cover_1 = st.selectbox(
-        "Jumlah CM (1)",
-        options=list(LAYER_OKTAS.keys()),
-        format_func=lambda x: LAYER_OKTAS.get(x, ""),
-    )
-    cloud_med_base_1 = st.number_input("Tinggi Dasar CM (m) 1", value=None)
-    cloud_med_dir_1 = st.selectbox(
-        "Arah Gerak CM (1)",
-        options=list(CLOUD_DIRECTION.keys()),
-        format_func=lambda x: CLOUD_DIRECTION.get(x, ""),
-    )
-
-    with st.expander("➕ Tambah Layer CM (2)"):
-      cloud_med_type_2 = st.selectbox(
-          "Jenis CM (2)",
-          options=list(MED_CLOUD_GENUS.keys()),
-          format_func=lambda x: MED_CLOUD_GENUS.get(x, ""),
+    # High Clouds
+    with col_high:
+      st.markdown("### ☁️ AWAN TINGGI")
+      cloud_high_type_ch = st.selectbox(
+          "CH",
+          options=list(CLOUD_HIGH_TYPE_CH.keys()),
+          format_func=lambda x: CLOUD_HIGH_TYPE_CH.get(x, ""),
       )
-      cloud_med_cover_2 = st.selectbox(
-          "Jumlah CM (2)",
-          options=list(LAYER_OKTAS.keys()),
-          format_func=lambda x: LAYER_OKTAS.get(x, ""),
-      )
-      cloud_med_base_2 = st.number_input("Tinggi Dasar CM (m) 2", value=None)
-      cloud_med_dir_2 = st.selectbox(
-          "Arah Gerak CM (2)",
-          options=list(CLOUD_DIRECTION.keys()),
-          format_func=lambda x: CLOUD_DIRECTION.get(x, ""),
+      cloud_high_cover_oktas = st.selectbox(
+          "NCH",
+          options=["/", "0", "1", "2", "3", "4", "5", "6", "7", "8"],
+          index=None,
       )
 
-  # High Clouds
-  with col_high:
-    st.markdown("### ☁️ AWAN TINGGI")
-    cloud_high_type_ch = st.selectbox(
-        "CH",
-        options=list(CLOUD_HIGH_TYPE_CH.keys()),
-        format_func=lambda x: CLOUD_HIGH_TYPE_CH.get(x, ""),
-    )
-    cloud_high_cover_oktas = st.selectbox(
-        "NCH",
-        options=["/", "0", "1", "2", "3", "4", "5", "6", "7", "8"],
-        index=None,
-    )
-
-    st.caption("Layer 1 (Utama)")
-    cloud_high_type_1 = st.selectbox(
-        "Jenis CH (1)",
-        options=list(HIGH_CLOUD_GENUS.keys()),
-        format_func=lambda x: HIGH_CLOUD_GENUS.get(x, ""),
-    )
-    cloud_high_cover_1 = st.selectbox(
-        "Jumlah CH (1)",
-        options=list(LAYER_OKTAS.keys()),
-        format_func=lambda x: LAYER_OKTAS.get(x, ""),
-    )
-    cloud_high_base_1 = st.number_input("Tinggi Dasar CH (m) 1", value=None)
-    cloud_high_dir_1 = st.selectbox(
-        "Arah Gerak CH (1)",
-        options=list(CLOUD_DIRECTION.keys()),
-        format_func=lambda x: CLOUD_DIRECTION.get(x, ""),
-    )
-
-    with st.expander("➕ Tambah Layer CH (2)"):
-      cloud_high_type_2 = st.selectbox(
-          "Jenis CH (2)",
+      st.caption("Layer 1 (Utama)")
+      cloud_high_type_1 = st.selectbox(
+          "Jenis CH (1)",
           options=list(HIGH_CLOUD_GENUS.keys()),
           format_func=lambda x: HIGH_CLOUD_GENUS.get(x, ""),
       )
-      cloud_high_cover_2 = st.selectbox(
-          "Jumlah CH (2)",
+      cloud_high_cover_1 = st.selectbox(
+          "Jumlah CH (1)",
           options=list(LAYER_OKTAS.keys()),
           format_func=lambda x: LAYER_OKTAS.get(x, ""),
       )
-      cloud_high_base_2 = st.number_input("Tinggi Dasar CH (m) 2", value=None)
-      cloud_high_dir_2 = st.selectbox(
-          "Arah Gerak CH (2)",
+      cloud_high_base_1 = st.number_input(
+          "Tinggi Dasar CH (m) 1", min_value=0, value=None, step=1, format="%d"
+      )
+      cloud_high_dir_1 = st.selectbox(
+          "Arah Gerak CH (1)",
           options=list(CLOUD_DIRECTION.keys()),
           format_func=lambda x: CLOUD_DIRECTION.get(x, ""),
       )
 
-  # --- SECTION 4: EVAPORATION, SUNSHINE & SOIL ---
-  st.subheader("4. Penguapan, Matahari & Tanah")
-  col_evap, col_sun, col_land = st.columns(3)
-  with col_evap:
-    st.markdown("`PENGUAPAN`")
-    evaporation_24hours_mm_eee = st.number_input(
-        "Penguapan 24 Jam (mm)", min_value=0.0, step=0.1, value=None
-    )
-    evaporation_eq_indicator_ie = st.selectbox(
-        "Indikator Alat (iE)",
-        options=[None, 0, 1, 2, 3, 4],
-        format_func=lambda x: "" if x is None else str(x),
+      with st.expander("➕ Tambah Layer CH (2)"):
+        cloud_high_type_2 = st.selectbox(
+            "Jenis CH (2)",
+            options=list(HIGH_CLOUD_GENUS.keys()),
+            format_func=lambda x: HIGH_CLOUD_GENUS.get(x, ""),
+        )
+        cloud_high_cover_2 = st.selectbox(
+            "Jumlah CH (2)",
+            options=list(LAYER_OKTAS.keys()),
+            format_func=lambda x: LAYER_OKTAS.get(x, ""),
+        )
+        cloud_high_base_2 = st.number_input(
+            "Tinggi Dasar CH (m) 2", min_value=0, value=None, step=1, format="%d"
+        )
+        cloud_high_dir_2 = st.selectbox(
+            "Arah Gerak CH (2)",
+            options=list(CLOUD_DIRECTION.keys()),
+            format_func=lambda x: CLOUD_DIRECTION.get(x, ""),
+        )
+
+    # --- SECTION 4: EVAPORATION, SUNSHINE & SOIL ---
+    st.subheader("4. Penguapan, Matahari & Tanah")
+    col_evap, col_sun, col_land = st.columns(3)
+    with col_evap:
+      st.markdown("`PENGUAPAN`")
+      evaporation_24hours_mm_eee = st.number_input(
+          "Penguapan 24 Jam (mm)", min_value=0.0, step=0.1, value=None
+      )
+      evaporation_eq_indicator_ie = st.selectbox(
+          "Indikator Alat (iE)",
+          options=[None, 0, 1, 2, 3, 4],
+          format_func=lambda x: "" if x is None else str(x),
+      )
+
+    with col_sun:
+      st.markdown("`MATAHARI`")
+      solar_rad_24h_jcm2_f24 = st.number_input(
+          "Radiasi Matahari (J/cm²)", min_value=0.0, value=None
+      )
+      sunshine_h_sss = st.number_input(
+          "Penyinaran (jam)",
+          min_value=0.0,
+          max_value=24.0,
+          step=0.1,
+          value=None,
+      )
+
+    with col_land:
+      st.markdown("`TANAH`")
+      land_cond = st.selectbox(
+          "Keadaan Tanah", options=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], index=None
+      )
+      land_note = st.text_input("Catatan Tanah", value="")
+
+    # --- SECTION 5: GENERATOR SUBMIT BUTTON ---
+    st.markdown("---")
+    st.subheader("5. Sandi SYNOP & METAR Generator")
+    submitted_generate = st.form_submit_button(
+        "⚡ Generate Sandi (SYNOP & METAR)",
+        type="primary",
+        width="stretch",
     )
 
-  with col_sun:
-    st.markdown("`MATAHARI`")
-    solar_rad_24h_jcm2_f24 = st.number_input(
-        "Radiasi Matahari (J/cm²)", min_value=0.0, value=None
-    )
-    sunshine_h_sss = st.number_input(
-        "Penyinaran (jam)", min_value=0.0, max_value=24.0, step=0.1, value=None
-    )
-
-  with col_land:
-    st.markdown("`TANAH`")
-    land_cond = st.selectbox(
-        "Keadaan Tanah", options=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], index=None
-    )
-    land_note = st.text_input("Catatan Tanah", value="")
-
-  # --- SECTION 5: GENERATOR & GTS BROADCAST CENTER ---
-  st.markdown("---")
-  st.subheader("5. Sandi SYNOP & METAR Generator")
+  raw_id = OBSERVER_ROSTER[selected_observer]
+  observer_id = custom_observer_id if raw_id is None else raw_id
 
   def generate_codes_from_form(update_widgets: bool = True):
-    """Coordinates payload construction, server preview call, and METAR synthesis."""
+    """Merakit payload JSON standar BMKGSoft, preview SYNOP, dan sintesis METAR."""
     hour_int = int(obs_hour.split(":")[0])
     iso_utc_timestamp = f"{obs_date.strftime('%Y-%m-%d')}T{hour_int:02d}:00:00Z"
+
+    def to_str_or_empty(val):
+      return "" if val is None else str(val).strip()
+
+    def to_int_or_none(val):
+      return int(val) if val is not None else None
+
+    def to_float_or_none(val):
+      return float(val) if val is not None else None
 
     payload = {
         "data_timestamp": iso_utc_timestamp,
         "bmkgsoft_id": int(STATION_ID),
-        "observer_id": int(observer_id) if observer_id else None,
-        "wind_dir_deg_dd": wind_dir,
-        "wind_indicator_iw": wind_indicator_iw,
-        "wind_speed_ff": wind_speed,
-        "visibility_vv": visibility,
-        "past_weather_w1": str(w1) if w1 is not None else "",
-        "past_weather_w2": str(w2) if w2 is not None else "",
-        "present_weather_ww": ww,
-        "temp_drybulb_c_tttttt": temp_dry,
-        "temp_wetbulb_c": temp_wet,
-        "temp_max_c_txtxtx": temp_max,
-        "temp_min_c_tntntn": temp_min,
+        "observer_id": to_int_or_none(observer_id),
+        "wind_dir_deg_dd": to_int_or_none(wind_dir),
+        "wind_indicator_iw": int(wind_indicator_iw),
+        "wind_speed_ff": to_int_or_none(wind_speed),
+        "visibility_vv": (
+            int(visibility)
+            if (visibility is not None and float(visibility).is_integer())
+            else to_float_or_none(visibility)
+        ),
+        "past_weather_w1": to_str_or_empty(w1),
+        "past_weather_w2": to_str_or_empty(w2),
+        "present_weather_ww": to_int_or_none(ww),
+        "temp_drybulb_c_tttttt": to_float_or_none(temp_dry),
+        "temp_wetbulb_c": to_float_or_none(temp_wet),
+        "temp_max_c_txtxtx": to_float_or_none(temp_max),
+        "temp_min_c_tntntn": to_float_or_none(temp_min),
         "pressure_reading_mb": None,
         "pressure_temp_c": None,
-        "pressure_qff_mb_derived": qff,
-        "pressure_qfe_mb_derived": qfe,
-        "rainfall_last_mm": rainfall_last_mm,
-        "cloud_cover_oktas_m": cloud_cover_oktas_m,
-        "cloud_vertical_vis": cloud_vertical_vis,
-        "cloud_low_type_cl": cloud_low_type_cl,
-        "cloud_low_cover_oktas": cloud_low_cover_oktas,
-        "cloud_low_type_1": cloud_low_type_1,
-        "cloud_low_type_2": str(cloud_low_type_2 or ""),
-        "cloud_low_type_3": str(cloud_low_type_3 or ""),
-        "cloud_low_cover_1": cloud_low_cover_1,
-        "cloud_low_cover_2": str(cloud_low_cover_2 or ""),
-        "cloud_low_cover_3": str(cloud_low_cover_3 or ""),
-        "cloud_low_base_1": cloud_low_base_1,
-        "cloud_low_base_2": cloud_low_base_2,
-        "cloud_low_base_3": cloud_low_base_3,
-        "cloud_low_peak_1": cloud_low_peak_1,
-        "cloud_low_peak_2": cloud_low_peak_2,
-        "cloud_low_dir_1": int(cloud_low_dir_1) if cloud_low_dir_1 is not None else None,
-        "cloud_low_dir_2": int(cloud_low_dir_2) if cloud_low_dir_2 is not None else None,
-        "cloud_low_dir_3": int(cloud_low_dir_3) if cloud_low_dir_3 is not None else None,
-        "cloud_elevation_angle_ec_1": cloud_elevation_angle_ec_1,
-        "cloud_elevation_angle_ec_2": cloud_elevation_angle_ec_2,
-        "cloud_low_dir_true_da_1": cloud_low_dir_true_da_1,
-        "cloud_low_dir_true_da_2": cloud_low_dir_true_da_2,
-        "cloud_med_type_cm": cloud_med_type_cm,
-        "cloud_med_cover_oktas": cloud_med_cover_oktas,
-        "cloud_med_type_1": cloud_med_type_1,
-        "cloud_med_type_2": str(cloud_med_type_2 or ""),
-        "cloud_med_cover_1": cloud_med_cover_1,
-        "cloud_med_cover_2": str(cloud_med_cover_2 or ""),
-        "cloud_med_base_1": cloud_med_base_1,
-        "cloud_med_base_2": cloud_med_base_2,
-        "cloud_med_dir_1": int(cloud_med_dir_1) if cloud_med_dir_1 is not None else None,
-        "cloud_med_dir_2": int(cloud_med_dir_2) if cloud_med_dir_2 is not None else None,
-        "cloud_high_type_ch": cloud_high_type_ch,
-        "cloud_high_cover_oktas": cloud_high_cover_oktas,
-        "cloud_high_type_1": cloud_high_type_1,
-        "cloud_high_type_2": str(cloud_high_type_2 or ""),
-        "cloud_high_cover_1": cloud_high_cover_1,
-        "cloud_high_cover_2": str(cloud_high_cover_2 or ""),
-        "cloud_high_base_1": cloud_high_base_1,
-        "cloud_high_base_2": cloud_high_base_2,
-        "cloud_high_dir_1": int(cloud_high_dir_1) if cloud_high_dir_1 is not None else None,
-        "cloud_high_dir_2": int(cloud_high_dir_2) if cloud_high_dir_2 is not None else None,
-        "solar_rad_24h_jcm2_f24": solar_rad_24h_jcm2_f24,
-        "sunshine_h_sss": sunshine_h_sss,
-        "evaporation_24hours_mm_eee": evaporation_24hours_mm_eee,
-        "evaporation_eq_indicator_ie": evaporation_eq_indicator_ie,
-        "land_cond": land_cond,
-        "land_note": land_note,
+        "pressure_qff_mb_derived": to_float_or_none(qff),
+        "pressure_qfe_mb_derived": to_float_or_none(qfe),
+        "rainfall_last_mm": (
+            int(rainfall_last_mm)
+            if (
+                rainfall_last_mm is not None
+                and float(rainfall_last_mm).is_integer()
+            )
+            else to_float_or_none(rainfall_last_mm)
+        ),
+        "cloud_cover_oktas_m": to_str_or_empty(cloud_cover_oktas_m),
+        "cloud_vertical_vis": to_int_or_none(cloud_vertical_vis),
+        "cloud_low_type_cl": to_str_or_empty(cloud_low_type_cl),
+        "cloud_low_cover_oktas": to_str_or_empty(cloud_low_cover_oktas),
+        "cloud_low_type_1": to_str_or_empty(cloud_low_type_1),
+        "cloud_low_type_2": to_str_or_empty(cloud_low_type_2),
+        "cloud_low_type_3": to_str_or_empty(cloud_low_type_3),
+        "cloud_low_cover_1": to_str_or_empty(cloud_low_cover_1),
+        "cloud_low_cover_2": to_str_or_empty(cloud_low_cover_2),
+        "cloud_low_cover_3": to_str_or_empty(cloud_low_cover_3),
+        "cloud_low_base_1": to_int_or_none(cloud_low_base_1),
+        "cloud_low_base_2": to_int_or_none(cloud_low_base_2),
+        "cloud_low_base_3": to_int_or_none(cloud_low_base_3),
+        "cloud_low_peak_1": to_int_or_none(cloud_low_peak_1),
+        "cloud_low_peak_2": to_int_or_none(cloud_low_peak_2),
+        "cloud_low_dir_1": to_int_or_none(cloud_low_dir_1),
+        "cloud_low_dir_2": to_int_or_none(cloud_low_dir_2),
+        "cloud_low_dir_3": to_int_or_none(cloud_low_dir_3),
+        "cloud_elevation_angle_ec_1": to_float_or_none(
+            cloud_elevation_angle_ec_1
+        ),
+        "cloud_elevation_angle_ec_2": to_float_or_none(
+            cloud_elevation_angle_ec_2
+        ),
+        "cloud_low_dir_true_da_1": to_int_or_none(cloud_low_dir_true_da_1),
+        "cloud_low_dir_true_da_2": to_int_or_none(cloud_low_dir_true_da_2),
+        "cloud_med_type_cm": to_str_or_empty(cloud_med_type_cm),
+        "cloud_med_cover_oktas": to_str_or_empty(cloud_med_cover_oktas),
+        "cloud_med_type_1": to_str_or_empty(cloud_med_type_1),
+        "cloud_med_type_2": to_str_or_empty(cloud_med_type_2),
+        "cloud_med_cover_1": to_str_or_empty(cloud_med_cover_1),
+        "cloud_med_cover_2": to_str_or_empty(cloud_med_cover_2),
+        "cloud_med_base_1": to_int_or_none(cloud_med_base_1),
+        "cloud_med_base_2": to_int_or_none(cloud_med_base_2),
+        "cloud_med_dir_1": to_int_or_none(cloud_med_dir_1),
+        "cloud_med_dir_2": to_int_or_none(cloud_med_dir_2),
+        "cloud_high_type_ch": to_str_or_empty(cloud_high_type_ch),
+        "cloud_high_cover_oktas": to_str_or_empty(cloud_high_cover_oktas),
+        "cloud_high_type_1": to_str_or_empty(cloud_high_type_1),
+        "cloud_high_type_2": to_str_or_empty(cloud_high_type_2),
+        "cloud_high_cover_1": to_str_or_empty(cloud_high_cover_1),
+        "cloud_high_cover_2": to_str_or_empty(cloud_high_cover_2),
+        "cloud_high_base_1": to_int_or_none(cloud_high_base_1),
+        "cloud_high_base_2": to_int_or_none(cloud_high_base_2),
+        "cloud_high_dir_1": to_int_or_none(cloud_high_dir_1),
+        "cloud_high_dir_2": to_int_or_none(cloud_high_dir_2),
+        "solar_rad_24h_jcm2_f24": to_float_or_none(solar_rad_24h_jcm2_f24),
+        "sunshine_h_sss": to_float_or_none(sunshine_h_sss),
+        "evaporation_24hours_mm_eee": to_float_or_none(
+            evaporation_24hours_mm_eee
+        ),
+        "evaporation_eq_indicator_ie": (
+            to_str_or_empty(evaporation_eq_indicator_ie)
+            if evaporation_eq_indicator_ie is not None
+            else None
+        ),
+        "land_cond": to_int_or_none(land_cond),
+        "land_note": to_str_or_empty(land_note),
     }
     apply_sky_condition_rules(payload, cloud_cover_oktas_m)
+
+    # Paksa seluruh kolom kode/jumlah awan tetap bertipe string setelah aturan langit diterapkan
+    cloud_str_fields = [
+        "cloud_cover_oktas_m",
+        "cloud_low_type_cl",
+        "cloud_low_cover_oktas",
+        "cloud_low_type_1",
+        "cloud_low_type_2",
+        "cloud_low_type_3",
+        "cloud_low_cover_1",
+        "cloud_low_cover_2",
+        "cloud_low_cover_3",
+        "cloud_med_type_cm",
+        "cloud_med_cover_oktas",
+        "cloud_med_type_1",
+        "cloud_med_type_2",
+        "cloud_med_cover_1",
+        "cloud_med_cover_2",
+        "cloud_high_type_ch",
+        "cloud_high_cover_oktas",
+        "cloud_high_type_1",
+        "cloud_high_type_2",
+        "cloud_high_cover_1",
+        "cloud_high_cover_2",
+    ]
+    for field in cloud_str_fields:
+      payload[field] = to_str_or_empty(payload.get(field))
 
     # 1. Fetch SYNOP dari Preview
     with st.spinner("Mengambil kalkulasi & sandi SYNOP dari BMKGSoft..."):
@@ -643,7 +727,7 @@ with tab_input:
       else:
         st.warning(f"Preview API status {code}: {err_msg}")
 
-    # 2. Derive Dew Point & METAR Layers
+    # 2. Derive Dew Point, RH & METAR Layers
     p_qff = float(qff) if qff else 1013.25
     server_td = calc_data.get("temp_dewpoint_c_tdtdtd")
     t_dew = (
@@ -654,6 +738,21 @@ with tab_input:
             if (temp_dry is not None and temp_wet is not None)
             else None
         )
+    )
+
+    server_rh = calc_data.get("relative_humidity_pc")
+    if server_rh is not None:
+      computed_rh = round(float(server_rh), 1)
+    elif temp_dry is not None and temp_wet is not None:
+      computed_rh = compute_psychrometric_rh(
+          float(temp_dry), float(temp_wet), p_qff
+      )
+    else:
+      computed_rh = None
+
+    st.session_state["latest_rh_pc"] = computed_rh
+    st.session_state["latest_td_c"] = (
+        round(float(t_dew), 1) if t_dew is not None else None
     )
 
     vis_m = normalize_visibility_meters(visibility)
@@ -696,14 +795,55 @@ with tab_input:
       st.session_state["gts_metar_text"] = wmo_bulletin
 
     st.toast("✅ Sandi SYNOP & METAR berhasil digenerate!", icon="⚡")
-    return payload, calc_data, official_synop, raw_metar, wmo_bulletin, iso_utc_timestamp
+    return (
+        payload,
+        calc_data,
+        official_synop,
+        raw_metar,
+        wmo_bulletin,
+        iso_utc_timestamp,
+    )
 
-  if st.button(
-      "⚡ Generate Sandi (SYNOP & METAR)",
-      type="primary",
-      use_container_width=True,
-  ):
+  if submitted_generate:
     generate_codes_from_form(update_widgets=True)
+
+  # --- INDIKATOR RH & TITIK EMBUN HASIL PENGAMATAN ---
+  latest_rh = st.session_state.get("latest_rh_pc")
+  latest_td = st.session_state.get("latest_td_c")
+  if latest_rh is not None:
+    if latest_rh >= 85:
+      rh_label = "Sangat Lembab / Basah (Potensi Kabut / Hujan)"
+      delta_clr = "normal"
+    elif latest_rh >= 70:
+      rh_label = "Lembab (Normal Tropis)"
+      delta_clr = "off"
+    else:
+      rh_label = "Cenderung Kering"
+      delta_clr = "inverse"
+
+    c_rh1, c_rh2, c_rh3 = st.columns(3)
+    with c_rh1:
+      st.metric(
+          label="💧 Kelembapan Relatif (RH)",
+          value=f"{latest_rh} %",
+          delta=rh_label,
+          delta_color=delta_clr,
+      )
+    with c_rh2:
+      st.metric(
+          label="🌡️ Titik Embun (Td)",
+          value=f"{latest_td} °C" if latest_td is not None else "-",
+      )
+    with c_rh3:
+      depresi = (
+          round(float(temp_dry) - float(temp_wet), 1)
+          if (temp_dry is not None and temp_wet is not None)
+          else "-"
+      )
+      st.metric(
+          label="📉 Depresi Bola Basah (TT - Tw)",
+          value=f"{depresi} °C",
+      )
 
   if "gts_synop_text" not in st.session_state:
     st.session_state["gts_synop_text"] = ""
@@ -754,7 +894,9 @@ with tab_input:
         )
 
         if success:
-          st.success(f"✅ {msg} (Tersimpan sebagai `{target_ts}` di `metar_logs`)")
+          st.success(
+              f"✅ {msg} (Tersimpan sebagai `{target_ts}` di `metar_logs`)"
+          )
         else:
           st.error(f"❌ {msg} (Gagal siar, tercatat sebagai status 0)")
 
@@ -766,12 +908,12 @@ with tab_input:
     with st.expander(
         "🔍 Live Inspector: Outgoing Payload (Klik untuk melihat)", expanded=False
     ):
-      st.caption("Payload JSON yang telah dirakit dan siap dikirim ke BMKGSoft:")
+      st.caption(
+          "Payload JSON yang telah dirakit dan siap dikirim ke BMKGSoft:"
+      )
       st.json(st.session_state["latest_payload"])
 
-  submit_btn = st.button(
-      "💾 Simpan Lokal & Submit BMKGSoft", use_container_width=True
-  )
+  submit_btn = st.button("💾 Simpan Lokal & Submit BMKGSoft", width="stretch")
 
   if submit_btn:
     (
@@ -785,8 +927,16 @@ with tab_input:
 
     hour_int = int(obs_hour.split(":")[0])
     synop_input = st.session_state.get("gts_synop_text", "")
-    final_synop = synop_input.strip() if synop_input and synop_input.strip() else official_synop
-    final_metar = current_metar if current_metar else st.session_state.get("latest_metar_code", "")
+    final_synop = (
+        synop_input.strip()
+        if synop_input and synop_input.strip()
+        else official_synop
+    )
+    final_metar = (
+        current_metar
+        if current_metar
+        else st.session_state.get("latest_metar_code", "")
+    )
 
     print("\n" + "=" * 60)
     print(f"[DEBUG SUBMIT] Timestamp : {iso_utc_timestamp} (Hour: {hour_int})")
@@ -799,7 +949,8 @@ with tab_input:
     )
 
     with st.expander(
-        f"🛠️ Debug Console — HTTP Status: {status_code}", expanded=not is_success
+        f"🛠️ Debug Console — HTTP Status: {status_code}",
+        expanded=not is_success,
     ):
       col_req, col_res = st.columns(2)
       with col_req:
@@ -812,7 +963,8 @@ with tab_input:
           st.json(parsed_res)
         except Exception:
           st.code(
-              resp_text or "<Badan respons kosong / Empty body>", language="text"
+              resp_text or "<Badan respons kosong / Empty body>",
+              language="text",
           )
 
     combined_record = {
@@ -830,7 +982,8 @@ with tab_input:
       )
       st.balloons()
       st.success(
-          f"✅ Terkirim ke BMKGSoft (Status {status_code}) & tersimpan lengkap di SQLite!"
+          f"✅ Terkirim ke BMKGSoft (Status {status_code}) & tersimpan lengkap"
+          " di SQLite!"
       )
     else:
       save_local_observation(
@@ -840,7 +993,8 @@ with tab_input:
           synced=0,
       )
       st.error(
-          f"⚠️ Gagal kirim ke BMKGSoft (HTTP {status_code}). Detail kegagalan terlihat pada Debug Console di atas."
+          f"⚠️ Gagal kirim ke BMKGSoft (HTTP {status_code}). Detail kegagalan"
+          " terlihat pada Debug Console di atas."
       )
 
 # ==============================================================================
@@ -863,13 +1017,13 @@ with tab_autopilot:
 
       btn_start = st.button(
           "🚀 START AUTOPILOT",
-          use_container_width=True,
+          width="stretch",
           disabled=is_running,
           type="primary",
       )
       btn_stop = st.button(
           "🛑 STOP AUTOPILOT",
-          use_container_width=True,
+          width="stretch",
           disabled=not is_running,
       )
 
@@ -884,10 +1038,9 @@ with tab_autopilot:
         st.rerun()
 
       st.markdown("---")
-      # Tombol uji coba manual
       btn_test_now = st.button(
           "⚡ Trigger Kirim Sekarang (Uji Coba)",
-          use_container_width=True,
+          width="stretch",
           disabled=not is_running,
           help=(
               "Jalankan siklus transmisi ME-48 & METAR sekarang juga tanpa"
@@ -901,7 +1054,6 @@ with tab_autopilot:
           test_min = 0 if now_test.minute < 30 else 30
 
           if test_min == 0:
-            # Siklus jam bulat: Kirim ME-48 + METAR :00
             p, _ = st.session_state.autopilot._execute_hourly_observation(
                 now_test, now_test.hour
             )
@@ -909,7 +1061,6 @@ with tab_autopilot:
                 now_test, now_test.hour, 0, prebuilt_payload=p
             )
           else:
-            # Siklus setengah jam: Khusus buletin METAR :30 saja
             st.session_state.autopilot._execute_metar_transmission(
                 now_test, now_test.hour, 30
             )
@@ -939,7 +1090,7 @@ with tab_autopilot:
         st.error("🔴 **AUTOPILOT STOPPED / IDLE**")
         st.caption("Engine tidak berjalan. Tidak ada data yang dikirim.")
 
-      if st.button("🔄 Refresh Status", use_container_width=True):
+      if st.button("🔄 Refresh Status", width="stretch"):
         st.rerun()
 
   with st.expander("ℹ️ Detail Logika Autopilot Terpasang", expanded=False):
@@ -956,8 +1107,8 @@ with tab_autopilot:
 with tab_evap:
   st.subheader("🪣 Helper Pengukuran Panci Evaporasi")
   st.caption(
-      "Perhitungan Beda Tinggi (H) dan Evaporasi Harian (E = H + R <= 7.0) dengan"
-      " Penyimpanan SQLite"
+      "Perhitungan Beda Tinggi (H) dan Evaporasi Harian (E = H + R <= 7.0)"
+      " dengan Penyimpanan SQLite"
   )
 
   today_dt = datetime.now()
@@ -1002,13 +1153,13 @@ with tab_evap:
           ),
       },
       hide_index=True,
-      use_container_width=True,
+      width="stretch",
   )
 
   if st.button(
       "Hitung & Simpan Evaporasi ke Database",
       type="primary",
-      use_container_width=True,
+      width="stretch",
   ):
     ev_res = compute_pan_evaporation(
         edited_ev_df, prev_month_last_scale2=ev_init_s2
@@ -1020,8 +1171,12 @@ with tab_evap:
         date_str = f"{ev_year}-{ev_month:02d}-{int(row['TGL']):02d}"
         save_pan_evaporation_record(
             obs_date=date_str,
-            scale_1=float(row["scale_1"]) if pd.notnull(row["scale_1"]) else None,
-            scale_2=float(row["scale_2"]) if pd.notnull(row["scale_2"]) else 20.0,
+            scale_1=(
+                float(row["scale_1"]) if pd.notnull(row["scale_1"]) else None
+            ),
+            scale_2=(
+                float(row["scale_2"]) if pd.notnull(row["scale_2"]) else 20.0
+            ),
             diff_h=float(row["diff_h"]) if pd.notnull(row["diff_h"]) else None,
             rainfall_r=(
                 float(row["rainfall_r"])
@@ -1057,7 +1212,7 @@ with tab_evap:
                 "EV (E=H+R)", format="%.1f"
             ),
         },
-        use_container_width=True,
+        width="stretch",
     )
     st.download_button(
         "📥 Unduh CSV Evaporasi",

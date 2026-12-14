@@ -4,6 +4,13 @@ Meteorological calculations, conversions, and BMKG sky condition rules.
 """
 
 import math
+import numpy as np
+import streamlit as st
+from data_model import (
+    fetch_hybrid_ensemble_forecast,
+    get_current_synoptic_target,
+    parse_ensemble_hourly_table,
+)
 
 
 def derive_dew_point(
@@ -76,3 +83,23 @@ def apply_sky_condition_rules(payload: dict, c_oktas: str) -> None:
     payload[f"{prefix}_type_1"] = c_type
     payload[f"{prefix}_cover_1"] = val
     payload[f"{prefix}_dir_1"] = dir_val
+
+def compute_psychrometric_rh(
+    t_dry: float, t_wet: float, pressure_hpa: float = 1010.0
+) -> float:
+  """Menghitung Kelembapan Relatif (RH %) dari Suhu Bola Kering & Bola Basah (Standar WMO)."""
+  es_dry = 6.112 * np.exp((17.67 * t_dry) / (t_dry + 243.5))
+  es_wet = 6.112 * np.exp((17.67 * t_wet) / (t_wet + 243.5))
+  gamma = 0.00066 * (1.0 + 0.00115 * t_wet)
+  e_actual = es_wet - gamma * pressure_hpa * (t_dry - t_wet)
+  rh = (e_actual / es_dry) * 100.0
+  return round(max(0.0, min(100.0, rh)), 1)
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def get_cached_sidebar_forecast(lat: float, lon: float):
+  raw = fetch_hybrid_ensemble_forecast(lat, lon)
+  if not raw:
+    return None
+  df_fc = parse_ensemble_hourly_table(raw)
+  return get_current_synoptic_target(df_fc)

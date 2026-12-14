@@ -32,14 +32,14 @@ logger = logging.getLogger("AutopilotEngine")
 
 DEFAULT_FALLBACK_RECORD = {
     "data_timestamp": "2026-01-01T00:00:00Z",
-    "bmkgsoft_id": "54",
-    "observer_id": 531,
-    "visibility_vv": 8.0,
+    "bmkgsoft_id": 54,
+    "observer_id": 6480,
+    "visibility_vv": 8,
     "present_weather_ww": 2,
-    "past_weather_w1": 2,
-    "past_weather_w2": 2,
+    "past_weather_w1": "2",
+    "past_weather_w2": "2",
     "weather_indicator_ix": 1,
-    "land_cond": "0",
+    "land_cond": 0,
     "cloud_cover_oktas_m": "4",
     "cloud_low_type_cl": "1",
     "cloud_med_type_cm": "/",
@@ -47,6 +47,7 @@ DEFAULT_FALLBACK_RECORD = {
     "encoded_synop": "AAXX 17124 96655 41580 40000 10314 20252 30048 40094 70222 841//=",
     "encoded_metar": "METAR WAGB 171200Z 00000KT 8000 FEW015 31/25 Q1009 NOSIG=",
 }
+
 
 def splice_metar(
     prev_metar: str,
@@ -76,6 +77,7 @@ def splice_metar(
       f"METAR WAGB {day_str}{time_str} {wind_str} {visual_part} {temp_dew_str}"
       f" {qnh_str} NOSIG="
   )
+
 
 def splice_synop(
     prev_synop: str,
@@ -210,7 +212,7 @@ class BMKGAutopilot:
     obs = get_current_synoptic_target(df)
 
     is_synoptic_hour = (target_hour % 3) == 0 and target_min == 0
-    rainfall_val = 0.0 if is_synoptic_hour else None
+    rainfall_val = 0 if is_synoptic_hour else None
 
     now_utc = datetime.now(timezone.utc)
     target_timestamp = (
@@ -227,19 +229,174 @@ class BMKGAutopilot:
         prev_synop_str, now_utc, target_hour, obs, is_synoptic_hour
     )
 
+    # Helper normalisasi tipe data agar identik dengan schema API BMKGSoft
+    def to_str_or_empty(val):
+      return "" if val is None else str(val).strip()
+
+    def to_int_or_none(val):
+      if val is None or str(val).strip() == "":
+        return None
+      return int(float(val))
+
+    def to_float_or_none(val):
+      if val is None or str(val).strip() == "":
+        return None
+      return float(val)
+
+    vis_raw = latest_record.get("visibility_vv")
+    vis_clean = (
+        int(float(vis_raw))
+        if (vis_raw is not None and str(vis_raw).strip() != "" and float(vis_raw).is_integer())
+        else to_float_or_none(vis_raw)
+    )
+
     payload = {
-        **latest_record,
         "data_timestamp": target_timestamp,
-        "temp_drybulb_c_tttttt": obs["tt_c"],
-        "temp_wetbulb_c": obs["tw_c"],
-        "temp_dewpoint_c_tdtdtd": obs["td_c"],
-        "relative_humidity_pc": obs["rh_pc"],
-        "pressure_qfe_mb_derived": obs["qfe_mb"],
-        "pressure_qff_mb_derived": obs["qff_mb"],
+        "bmkgsoft_id": int(float(latest_record.get("bmkgsoft_id") or 54)),
+        "observer_id": int(float(latest_record.get("observer_id") or 6480)),
         "wind_dir_deg_dd": 0,
-        "wind_speed_ff": 0,
         "wind_indicator_iw": 4,
+        "wind_speed_ff": 0,
+        "visibility_vv": vis_clean,
+        "past_weather_w1": to_str_or_empty(latest_record.get("past_weather_w1")),
+        "past_weather_w2": to_str_or_empty(latest_record.get("past_weather_w2")),
+        "present_weather_ww": to_int_or_none(
+            latest_record.get("present_weather_ww")
+        ),
+        "temp_drybulb_c_tttttt": float(obs["tt_c"]),
+        "temp_wetbulb_c": float(obs["tw_c"]),
+        "temp_max_c_txtxtx": None,
+        "temp_min_c_tntntn": None,
+        "pressure_reading_mb": None,
+        "pressure_temp_c": None,
+        "pressure_qff_mb_derived": float(obs["qff_mb"]),
+        "pressure_qfe_mb_derived": float(obs["qfe_mb"]),
         "rainfall_last_mm": rainfall_val,
+        "cloud_cover_oktas_m": to_str_or_empty(
+            latest_record.get("cloud_cover_oktas_m")
+        ),
+        "cloud_vertical_vis": to_int_or_none(
+            latest_record.get("cloud_vertical_vis")
+        ),
+        "cloud_low_type_cl": to_str_or_empty(
+            latest_record.get("cloud_low_type_cl")
+        ),
+        "cloud_low_cover_oktas": to_str_or_empty(
+            latest_record.get("cloud_low_cover_oktas")
+        ),
+        "cloud_low_type_1": to_str_or_empty(
+            latest_record.get("cloud_low_type_1")
+        ),
+        "cloud_low_type_2": to_str_or_empty(
+            latest_record.get("cloud_low_type_2")
+        ),
+        "cloud_low_type_3": to_str_or_empty(
+            latest_record.get("cloud_low_type_3")
+        ),
+        "cloud_low_cover_1": to_str_or_empty(
+            latest_record.get("cloud_low_cover_1")
+        ),
+        "cloud_low_cover_2": to_str_or_empty(
+            latest_record.get("cloud_low_cover_2")
+        ),
+        "cloud_low_cover_3": to_str_or_empty(
+            latest_record.get("cloud_low_cover_3")
+        ),
+        "cloud_low_base_1": to_int_or_none(
+            latest_record.get("cloud_low_base_1")
+        ),
+        "cloud_low_base_2": to_int_or_none(
+            latest_record.get("cloud_low_base_2")
+        ),
+        "cloud_low_base_3": to_int_or_none(
+            latest_record.get("cloud_low_base_3")
+        ),
+        "cloud_low_peak_1": to_int_or_none(
+            latest_record.get("cloud_low_peak_1")
+        ),
+        "cloud_low_peak_2": to_int_or_none(
+            latest_record.get("cloud_low_peak_2")
+        ),
+        "cloud_low_dir_1": to_int_or_none(latest_record.get("cloud_low_dir_1")),
+        "cloud_low_dir_2": to_int_or_none(latest_record.get("cloud_low_dir_2")),
+        "cloud_low_dir_3": to_int_or_none(latest_record.get("cloud_low_dir_3")),
+        "cloud_elevation_angle_ec_1": to_float_or_none(
+            latest_record.get("cloud_elevation_angle_ec_1")
+        ),
+        "cloud_elevation_angle_ec_2": to_float_or_none(
+            latest_record.get("cloud_elevation_angle_ec_2")
+        ),
+        "cloud_low_dir_true_da_1": to_int_or_none(
+            latest_record.get("cloud_low_dir_true_da_1")
+        ),
+        "cloud_low_dir_true_da_2": to_int_or_none(
+            latest_record.get("cloud_low_dir_true_da_2")
+        ),
+        "cloud_med_type_cm": to_str_or_empty(
+            latest_record.get("cloud_med_type_cm")
+        ),
+        "cloud_med_cover_oktas": to_str_or_empty(
+            latest_record.get("cloud_med_cover_oktas")
+        ),
+        "cloud_med_type_1": to_str_or_empty(
+            latest_record.get("cloud_med_type_1")
+        ),
+        "cloud_med_type_2": to_str_or_empty(
+            latest_record.get("cloud_med_type_2")
+        ),
+        "cloud_med_cover_1": to_str_or_empty(
+            latest_record.get("cloud_med_cover_1")
+        ),
+        "cloud_med_cover_2": to_str_or_empty(
+            latest_record.get("cloud_med_cover_2")
+        ),
+        "cloud_med_base_1": to_int_or_none(
+            latest_record.get("cloud_med_base_1")
+        ),
+        "cloud_med_base_2": to_int_or_none(
+            latest_record.get("cloud_med_base_2")
+        ),
+        "cloud_med_dir_1": to_int_or_none(latest_record.get("cloud_med_dir_1")),
+        "cloud_med_dir_2": to_int_or_none(latest_record.get("cloud_med_dir_2")),
+        "cloud_high_type_ch": to_str_or_empty(
+            latest_record.get("cloud_high_type_ch")
+        ),
+        "cloud_high_cover_oktas": to_str_or_empty(
+            latest_record.get("cloud_high_cover_oktas")
+        ),
+        "cloud_high_type_1": to_str_or_empty(
+            latest_record.get("cloud_high_type_1")
+        ),
+        "cloud_high_type_2": to_str_or_empty(
+            latest_record.get("cloud_high_type_2")
+        ),
+        "cloud_high_cover_1": to_str_or_empty(
+            latest_record.get("cloud_high_cover_1")
+        ),
+        "cloud_high_cover_2": to_str_or_empty(
+            latest_record.get("cloud_high_cover_2")
+        ),
+        "cloud_high_base_1": to_int_or_none(
+            latest_record.get("cloud_high_base_1")
+        ),
+        "cloud_high_base_2": to_int_or_none(
+            latest_record.get("cloud_high_base_2")
+        ),
+        "cloud_high_dir_1": to_int_or_none(
+            latest_record.get("cloud_high_dir_1")
+        ),
+        "cloud_high_dir_2": to_int_or_none(
+            latest_record.get("cloud_high_dir_2")
+        ),
+        "solar_rad_24h_jcm2_f24": None,
+        "sunshine_h_sss": None,
+        "evaporation_24hours_mm_eee": None,
+        "evaporation_eq_indicator_ie": None,
+        "land_cond": to_int_or_none(latest_record.get("land_cond")),
+        "land_note": to_str_or_empty(latest_record.get("land_note")),
+        # Metadata internal untuk database lokal (tidak dikirim ke API BMKGSoft)
+        "temp_dewpoint_c_tdtdtd": float(obs["td_c"]),
+        "relative_humidity_pc": float(obs["rh_pc"]),
         "rainfall_indicator_ir": 4,
         "encoded_metar": new_metar_str,
         "encoded_synop": new_synop_str,
@@ -291,16 +448,19 @@ class BMKGAutopilot:
       payload, obs = self._build_payload(target_hour, target_min=0)
       target_ts = payload["data_timestamp"]
 
+      internal_keys = {
+          "created_at",
+          "synced_to_bmkg",
+          "encoded_synop",
+          "encoded_metar",
+          "temp_dewpoint_c_tdtdtd",
+          "relative_humidity_pc",
+          "rainfall_indicator_ir",
+          "weather_indicator_ix",
+          "pressure_3h_diff_mb_ppp",
+      }
       api_payload = {
-          k: v
-          for k, v in payload.items()
-          if k
-          not in (
-              "created_at",
-              "synced_to_bmkg",
-              "encoded_synop",
-              "encoded_metar",
-          )
+          k: v for k, v in payload.items() if k not in internal_keys
       }
 
       # 1. Transmisi ke BMKGSoft
