@@ -1,12 +1,9 @@
 from datetime import datetime, timezone
-import json
 import logging
 import re
 import sqlite3
 import threading
-import time
 from typing import Any, Dict, Optional, Tuple
-import pandas as pd
 
 # Modul Transmisi & Autentikasi Stasiun
 from api_client import (
@@ -30,6 +27,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger("AutopilotEngine")
 
+WORKER_THREAD_NAME = "WAGB_SQL_Worker"
+
 DEFAULT_FALLBACK_RECORD = {
     "data_timestamp": "2026-01-01T00:00:00Z",
     "bmkgsoft_id": 54,
@@ -44,8 +43,12 @@ DEFAULT_FALLBACK_RECORD = {
     "cloud_low_type_cl": "1",
     "cloud_med_type_cm": "/",
     "cloud_high_type_ch": "/",
-    "encoded_synop": "AAXX 17124 96655 41580 40000 10314 20252 30048 40094 70222 841//=",
-    "encoded_metar": "METAR WAGB 171200Z 00000KT 8000 FEW015 31/25 Q1009 NOSIG=",
+    "encoded_synop": (
+        "AAXX 17124 96655 41580 40000 10314 20252 30048 40094 70222 841//="
+    ),
+    "encoded_metar": (
+        "METAR WAGB 171200Z 00000KT 8000 FEW015 31/25 Q1009 NOSIG="
+    ),
 }
 
 
@@ -145,7 +148,12 @@ class BMKGAutopilot:
   def __init__(self, db_path: str = DB_PATH):
     self.db_path = db_path
     self._stop_event = threading.Event()
+    self._state_lock = threading.Lock()
     self._thread: Optional[threading.Thread] = None
+
+    # Status aktif terpisah untuk SYNOP (ME-48) dan METAR
+    self.auto_synop_enabled: bool = False
+    self.auto_metar_enabled: bool = False
 
     # Teks sandi / status terbaca manusia untuk tampilan antarmuka
     self.last_me48_sent: Optional[str] = None
@@ -157,34 +165,105 @@ class BMKGAutopilot:
 
     init_db(self.db_path)
 
-  def is_running(self) -> bool:
-    return self._thread is not None and self._thread.is_alive()
+  def _connect_db(self) -> sqlite3.Connection:
+    """Membuka koneksi SQLite dengan mode WAL dan timeout agar aman diakses multi-proses."""
+    conn = sqlite3.connect(self.db_path, timeout=10)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.row_factory = sqlite3.Row
+    return conn
 
-  def start(self):
+  def is_running(self) -> bool:
+    """Memeriksa apakah worker thread aktif dan tidak sedang dalam proses berhenti."""
+    if self._stop_event.is_set():
+      return False
+    if self._thread is not None and self._thread.is_alive():
+      return True
+    return any(
+        t.name == WORKER_THREAD_NAME and t.is_alive()
+        for t in threading.enumerate()
+    )
+
+  def _ensure_worker_started(self):
+    """Menyalakan worker thread jika belum berjalan."""
     if self.is_running():
-      logger.warning("Autopilot sudah aktif.")
       return
     self._stop_event.clear()
     self._thread = threading.Thread(
-        target=self._run_loop, name="WAGB_SQL_Worker", daemon=True
+        target=self._run_loop, name=WORKER_THREAD_NAME, daemon=True
     )
     self._thread.start()
-    logger.info("=== AUTOPILOT ENGINE STARTED (EXACT :00 & :30 TRIGGER) ===")
+    logger.info("=== AUTOPILOT WORKER THREAD STARTED ===")
+
+  def _stop_worker_if_idle(self):
+    """Menghentikan worker thread seketika jika SYNOP maupun METAR sudah nonaktif."""
+    if not self.auto_synop_enabled and not self.auto_metar_enabled:
+      self._stop_event.set()
+      if self._thread and self._thread.is_alive():
+        self._thread.join(timeout=5)
+      self._thread = None
+      logger.info("=== AUTOPILOT WORKER THREAD STOPPED (ALL MODES OFF) ===")
+
+  # --- KONTROL TERPISAH: SYNOP (ME-48) ---
+  def start_synop(self):
+    with self._state_lock:
+      self.auto_synop_enabled = True
+      self._ensure_worker_started()
+      logger.info("🟢 AUTO SYNOP (ME-48) ENABLED")
+
+  def stop_synop(self):
+    with self._state_lock:
+      self.auto_synop_enabled = False
+      logger.info("🔴 AUTO SYNOP (ME-48) DISABLED")
+      self._stop_worker_if_idle()
+
+  # --- KONTROL TERPISAH: METAR ---
+  def start_metar(self):
+    with self._state_lock:
+      self.auto_metar_enabled = True
+      self._ensure_worker_started()
+      logger.info("🟢 AUTO METAR ENABLED")
+
+  def stop_metar(self):
+    with self._state_lock:
+      self.auto_metar_enabled = False
+      logger.info("🔴 AUTO METAR DISABLED")
+      self._stop_worker_if_idle()
+
+  # --- KONTROL GABUNGAN (OPSIONAL: START/STOP SEMUA SEKALIGUS) ---
+  def start(self):
+    with self._state_lock:
+      self.auto_synop_enabled = True
+      self.auto_metar_enabled = True
+      self._ensure_worker_started()
+      logger.info("=== ALL AUTOPILOT MODES STARTED (SYNOP + METAR) ===")
 
   def stop(self):
-    self._stop_event.set()
-    if self._thread:
-      self._thread.join(timeout=3)
-    logger.info("=== AUTOPILOT ENGINE STOPPED ===")
+    with self._state_lock:
+      self.auto_synop_enabled = False
+      self.auto_metar_enabled = False
+      self._stop_worker_if_idle()
 
   def _get_active_headers(self) -> Dict[str, str]:
     token, cookie = load_stored_tokens()
     return get_api_headers(token, cookie)
 
+  def _metar_already_logged(self, target_iso: str) -> bool:
+    """Cek apakah buletin METAR untuk jam/menit tersebut sudah tersimpan di metar_logs."""
+    try:
+      with self._connect_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT 1 FROM metar_logs WHERE bulletin_ts = ? LIMIT 1",
+            (target_iso,),
+        )
+        return cursor.fetchone() is not None
+    except Exception as err:
+      logger.warning(f"Gagal memeriksa duplikat METAR di database: {err}")
+      return False
+
   def _fetch_latest_from_sql(self) -> Dict[str, Any]:
     try:
-      with sqlite3.connect(self.db_path) as conn:
-        conn.row_factory = sqlite3.Row
+      with self._connect_db() as conn:
         cursor = conn.cursor()
         cursor.execute(
             "SELECT * FROM me48_observations ORDER BY data_timestamp DESC"
@@ -229,7 +308,6 @@ class BMKGAutopilot:
         prev_synop_str, now_utc, target_hour, obs, is_synoptic_hour
     )
 
-    # Helper normalisasi tipe data agar identik dengan schema API BMKGSoft
     def to_str_or_empty(val):
       return "" if val is None else str(val).strip()
 
@@ -246,7 +324,11 @@ class BMKGAutopilot:
     vis_raw = latest_record.get("visibility_vv")
     vis_clean = (
         int(float(vis_raw))
-        if (vis_raw is not None and str(vis_raw).strip() != "" and float(vis_raw).is_integer())
+        if (
+            vis_raw is not None
+            and str(vis_raw).strip() != ""
+            and float(vis_raw).is_integer()
+        )
         else to_float_or_none(vis_raw)
     )
 
@@ -411,31 +493,53 @@ class BMKGAutopilot:
       current_hour = now_utc.hour
       date_str = now_utc.strftime("%Y%m%d")
 
-      # 1. Pemicu Menit :00 (Jendela menit 0-1): Kirim ME-48 + METAR :00 sekaligus
-      target_me48_id = f"{date_str}_{current_hour:02d}00"
-      if minute in (0, 1) and self._last_me48_trigger_id != target_me48_id:
-        p_hourly, _ = self._execute_hourly_observation(now_utc, current_hour)
-        self._last_me48_trigger_id = target_me48_id
+      # 1. Pemicu Menit :00 (Jendela menit 0-1)
+      if minute in (0, 1):
+        p_hourly = None
+        target_me48_id = f"{date_str}_{current_hour:02d}00"
 
-        # Mengoper p_hourly agar tidak memanggil fetch model dua kali
+        # A. Jalankan ME-48 / SYNOP jika mode SYNOP aktif
+        if (
+            self.auto_synop_enabled
+            and self._last_me48_trigger_id != target_me48_id
+        ):
+          p_hourly, _ = self._execute_hourly_observation(now_utc, current_hour)
+          self._last_me48_trigger_id = target_me48_id
+
+        if self._stop_event.is_set():
+          break
+
+        # B. Jalankan METAR :00 jika mode METAR aktif (memakai p_hourly jika tersedia)
         target_metar_00_id = f"{date_str}_{current_hour:02d}00"
-        self._execute_metar_transmission(
-            now_utc, current_hour, 0, prebuilt_payload=p_hourly
-        )
-        self._last_metar_trigger_id = target_metar_00_id
+        if (
+            self.auto_metar_enabled
+            and self._last_metar_trigger_id != target_metar_00_id
+        ):
+          self._execute_metar_transmission(
+              now_utc, current_hour, 0, prebuilt_payload=p_hourly
+          )
+          self._last_metar_trigger_id = target_metar_00_id
 
       # 2. Pemicu Menit :30 (Jendela menit 30-31): Khusus transmisi METAR :30
       elif minute in (30, 31):
         target_metar_30_id = f"{date_str}_{current_hour:02d}30"
-        if self._last_metar_trigger_id != target_metar_30_id:
+        if (
+            self.auto_metar_enabled
+            and self._last_metar_trigger_id != target_metar_30_id
+        ):
           self._execute_metar_transmission(now_utc, current_hour, 30)
           self._last_metar_trigger_id = target_metar_30_id
 
-      time.sleep(10)
+      # wait(10) langsung terbangun seketika saat stop_event.set() dipanggil
+      if self._stop_event.wait(timeout=10):
+        break
 
   def _execute_hourly_observation(
       self, now_utc: datetime, target_hour: int
   ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    if self._stop_event.is_set() or not self.auto_synop_enabled:
+      return None, None
+
     is_main_synop = (target_hour % 3) == 0
     cycle_label = "SINOPTIK" if is_main_synop else "BIASA"
     logger.info(
@@ -447,6 +551,9 @@ class BMKGAutopilot:
       headers = self._get_active_headers()
       payload, obs = self._build_payload(target_hour, target_min=0)
       target_ts = payload["data_timestamp"]
+
+      if self._stop_event.is_set() or not self.auto_synop_enabled:
+        return None, None
 
       internal_keys = {
           "created_at",
@@ -488,7 +595,8 @@ class BMKGAutopilot:
           gts_ok, gts_msg = broadcast_to_gts(payload["encoded_synop"], headers)
           if gts_ok:
             logger.info(
-                f"✅ GTS SYNOP {target_hour:02d}Z tersiar: {payload['encoded_synop']}"
+                f"✅ GTS SYNOP {target_hour:02d}Z tersiar:"
+                f" {payload['encoded_synop']}"
             )
           else:
             logger.warning(f"⚠️ GTS SYNOP gagal tersiar: {gts_msg}")
@@ -505,7 +613,6 @@ class BMKGAutopilot:
       )
       logger.info(f"💾 Record ME-48 berhasil disimpan ke SQLite ({target_ts}).")
 
-      # Perbarui string status tampilan
       self.last_me48_sent = (
           f"[{target_hour:02d}:00Z] "
           + (
@@ -529,10 +636,22 @@ class BMKGAutopilot:
       target_min: int,
       prebuilt_payload: Optional[Dict[str, Any]] = None,
   ):
+    if self._stop_event.is_set() or not self.auto_metar_enabled:
+      return
+
     time_str = f"{target_hour:02d}{target_min:02d}Z"
     target_iso = (
         f"{now_utc.strftime('%Y-%m-%d')}T{target_hour:02d}:{target_min:02d}:00Z"
     )
+
+    # Lewati jika METAR pada jam/menit ini sudah ada (mis. dari input manual/webhook web lain)
+    if self._metar_already_logged(target_iso):
+      logger.info(
+          f"⏭️ [SKIP METAR] Buletin {time_str} sudah tercatat di metar_logs."
+      )
+      self.last_metar_sent = f"[{time_str}] Dilewati (sudah ada di DB)"
+      return
+
     logger.info(f"[TRIGGER METAR] Merakit sandi METAR untuk {time_str}...")
 
     try:
@@ -542,6 +661,9 @@ class BMKGAutopilot:
         payload = prebuilt_payload
       else:
         payload, _ = self._build_payload(target_hour, target_min)
+
+      if self._stop_event.is_set() or not self.auto_metar_enabled:
+        return
 
       metar_code = payload.get("encoded_metar", "")
 
@@ -572,7 +694,6 @@ class BMKGAutopilot:
       )
       logger.info(f"💾 Riwayat METAR {time_str} tersimpan di tabel metar_logs.")
 
-      # Perbarui string status tampilan
       self.last_metar_sent = f"[{time_str}] {metar_code}"
 
     except Exception as e:

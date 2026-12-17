@@ -75,7 +75,6 @@ OBSERVER_ROSTER = {
     "Rovin Mahardika": 5883,
     "Sulia Mulia": 524,
     "Sunardi": 513,
-    "Other / Custom ID": None,
 }
 
 st.set_page_config(
@@ -90,6 +89,13 @@ css_path = os.path.join(os.path.dirname(__file__), "style.css")
 if os.path.exists(css_path):
   with open(css_path, encoding="utf-8") as f:
     st.markdown(f"<style>{f.read()}</style>", unsafe_allow_html=True)
+
+# --- SINGLETON AUTOPILOT ENGINE (SHARED ACROSS ALL TABS/SESSIONS) ---
+@st.cache_resource
+def get_autopilot_engine() -> BMKGAutopilot:
+    return BMKGAutopilot()
+
+autopilot = get_autopilot_engine()
 
 # --- SIDEBAR: AUTHORIZATION ---
 st.sidebar.header("Station Authorization")
@@ -181,14 +187,6 @@ with st.sidebar:
   except Exception as e:
     st.warning(f"Gagal memuat preview model: {e}")
 
-if "autopilot" not in st.session_state:
-  st.session_state.autopilot = None
-
-is_running = (
-    st.session_state.autopilot is not None
-    and st.session_state.autopilot.is_running()
-)
-
 st.title("Stasiun Meteorologi WAGB (96655) - Muara Teweh")
 
 tab_input, tab_autopilot, tab_evap, tab_db_reports = st.tabs([
@@ -220,12 +218,6 @@ with tab_input:
     with col_t3:
       selected_observer = st.selectbox(
           "Pengamat", options=list(OBSERVER_ROSTER.keys())
-      )
-      custom_observer_id = st.number_input(
-          "Custom Observer ID (jika pilih Other)",
-          value=None,
-          step=1,
-          format="%d",
       )
 
     # --- SECTION 2: WIND, WEATHER, PRESSURE & TEMPERATURE ---
@@ -578,8 +570,7 @@ with tab_input:
         width="stretch",
     )
 
-  raw_id = OBSERVER_ROSTER[selected_observer]
-  observer_id = custom_observer_id if raw_id is None else raw_id
+  observer_id = OBSERVER_ROSTER[selected_observer]
 
   def generate_codes_from_form(update_widgets: bool = True):
     """Merakit payload JSON standar BMKGSoft, preview SYNOP, dan sintesis METAR."""
@@ -997,11 +988,22 @@ with tab_input:
           " terlihat pada Debug Console di atas."
       )
 
+# Pastikan di bagian atas app.py (sebelum sidebar/tabs) sudah ada:
+# @st.cache_resource
+# def get_autopilot_engine() -> BMKGAutopilot:
+#     return BMKGAutopilot()
+#
+# autopilot = get_autopilot_engine()
+
 # ==============================================================================
 # TAB 2: AUTOPILOT CONTROLLER
 # ==============================================================================
 with tab_autopilot:
   st.subheader("Kontrol Operasional Autopilot")
+
+  synop_active = autopilot.auto_synop_enabled and autopilot.is_running()
+  metar_active = autopilot.auto_metar_enabled and autopilot.is_running()
+  any_active = synop_active or metar_active
 
   col_ctrl, col_status = st.columns([1, 2], gap="large")
 
@@ -1010,59 +1012,97 @@ with tab_autopilot:
       st.markdown("### Eksekusi Engine")
       st.write("Jadwal Transmisi Terjadwal:")
       st.markdown("""
-            * **ME-48**: Tiap jam bulat (menit `:00` UTC)
-            * **SEND GTS**: Jam sinoptik (`00, 03, 06... UTC`)
-            * **METAR**: Tiap 30 menit (menit `:00` & `:30` UTC)
+- **ME-48 / SYNOP**: Tiap jam bulat (`:00` UTC) & GTS (`00, 03, 06... UTC`)
+- **METAR**: Tiap 30 menit (menit `:00` & `:30` UTC)
             """)
 
-      btn_start = st.button(
-          "🚀 START AUTOPILOT",
-          width="stretch",
-          disabled=is_running,
-          type="primary",
-      )
-      btn_stop = st.button(
-          "🛑 STOP AUTOPILOT",
-          width="stretch",
-          disabled=not is_running,
-      )
+      # --- KONTROL TERPISAH: SYNOP (ME-48) & METAR (SUSUN VERTIKAL AGAR RAPI) ---
+      st.markdown("**1. Auto SYNOP / ME-48**")
+      if not synop_active:
+        if st.button(
+            "🚀 START AUTO SYNOP (ME-48)",
+            key="btn_start_synop",
+            use_container_width=True,
+            type="primary",
+        ):
+          autopilot.start_synop()
+          st.rerun()
+      else:
+        if st.button(
+            "🛑 STOP AUTO SYNOP (ME-48)",
+            key="btn_stop_synop",
+            use_container_width=True,
+        ):
+          autopilot.stop_synop()
+          st.rerun()
 
-      if btn_start:
-        st.session_state.autopilot = BMKGAutopilot()
-        st.session_state.autopilot.start()
-        st.rerun()
+      st.markdown("**2. Auto METAR**")
+      if not metar_active:
+        if st.button(
+            "🚀 START AUTO METAR",
+            key="btn_start_metar",
+            use_container_width=True,
+            type="primary",
+        ):
+          autopilot.start_metar()
+          st.rerun()
+      else:
+        if st.button(
+            "🛑 STOP AUTO METAR",
+            key="btn_stop_metar",
+            use_container_width=True,
+        ):
+          autopilot.stop_metar()
+          st.rerun()
 
-      if btn_stop:
-        if st.session_state.autopilot:
-          st.session_state.autopilot.stop()
-        st.rerun()
+      st.markdown("---")
+      # --- TOMBOL GABUNGAN (START / STOP SEMUA SEKALIGUS) ---
+      if not (synop_active and metar_active):
+        if st.button(
+            "▶️ START SEMUA (SYNOP + METAR)",
+            key="btn_start_all",
+            use_container_width=True,
+        ):
+          autopilot.start()
+          st.rerun()
+
+      if any_active:
+        if st.button(
+            "⏹️ STOP SEMUA ENGINE",
+            key="btn_stop_all",
+            use_container_width=True,
+        ):
+          autopilot.stop()
+          st.rerun()
 
       st.markdown("---")
       btn_test_now = st.button(
           "⚡ Trigger Kirim Sekarang (Uji Coba)",
-          width="stretch",
-          disabled=not is_running,
+          use_container_width=True,
+          disabled=not any_active,
           help=(
-              "Jalankan siklus transmisi ME-48 & METAR sekarang juga tanpa"
-              " menunggu menit :00/:30."
+              "Jalankan siklus transmisi sesuai mode yang sedang aktif"
+              " (SYNOP/METAR) sekarang juga tanpa menunggu menit :00/:30."
           ),
       )
 
-      if btn_test_now and st.session_state.autopilot:
+      if btn_test_now and any_active:
         with st.spinner("Mengeksekusi transmisi autopilot uji coba..."):
           now_test = datetime.now(timezone.utc)
           test_min = 0 if now_test.minute < 30 else 30
+          p_shared = None
 
-          if test_min == 0:
-            p, _ = st.session_state.autopilot._execute_hourly_observation(
+          if synop_active:
+            p_shared, _ = autopilot._execute_hourly_observation(
                 now_test, now_test.hour
             )
-            st.session_state.autopilot._execute_metar_transmission(
-                now_test, now_test.hour, 0, prebuilt_payload=p
-            )
-          else:
-            st.session_state.autopilot._execute_metar_transmission(
-                now_test, now_test.hour, 30
+
+          if metar_active:
+            autopilot._execute_metar_transmission(
+                now_test,
+                now_test.hour,
+                test_min,
+                prebuilt_payload=p_shared if test_min == 0 else None,
             )
 
         st.success(
@@ -1074,31 +1114,54 @@ with tab_autopilot:
   with col_status:
     with st.container(border=True):
       st.markdown("### Status Engine Aktif")
-      if is_running:
-        st.success("🟢 **AUTOPILOT RUNNING**: Worker thread aktif di background")
+
+      col_s1, col_s2 = st.columns(2)
+      with col_s1:
+        if synop_active:
+          st.success("🟢 **AUTO SYNOP (ME-48): AKTIF**")
+        else:
+          st.error("🔴 **AUTO SYNOP (ME-48): NONAKTIF**")
+      with col_s2:
+        if metar_active:
+          st.success("🟢 **AUTO METAR: AKTIF**")
+        else:
+          st.error("🔴 **AUTO METAR: NONAKTIF**")
+
+      if any_active:
         last_me48 = (
-            st.session_state.autopilot.last_me48_sent or "Menunggu menit :00..."
+            autopilot.last_me48_sent
+            or (
+                "Menunggu menit :00..."
+                if synop_active
+                else "Mode SYNOP dimatikan"
+            )
         )
         last_metar = (
-            st.session_state.autopilot.last_metar_sent
-            or "Menunggu menit :00 / :30..."
+            autopilot.last_metar_sent
+            or (
+                "Menunggu menit :00 / :30..."
+                if metar_active
+                else "Mode METAR dimatikan"
+            )
         )
 
         st.info(f"**ME-48 / SYNOP Terakhir Ditransmisikan:** `{last_me48}`")
         st.info(f"**METAR Terakhir Ditransmisikan:** `{last_metar}`")
       else:
-        st.error("🔴 **AUTOPILOT STOPPED / IDLE**")
-        st.caption("Engine tidak berjalan. Tidak ada data yang dikirim.")
+        st.caption(
+            "Worker thread dalam keadaan berhenti (IDLE). Tidak ada data yang"
+            " dikirim otomatis."
+        )
 
-      if st.button("🔄 Refresh Status", width="stretch"):
+      if st.button("🔄 Refresh Status", use_container_width=True):
         st.rerun()
 
   with st.expander("ℹ️ Detail Logika Autopilot Terpasang", expanded=False):
     st.markdown("""
-        1. **Carry-Over Otomatis:** Mengambil template visual (awan & jarak pandang) dari record `me48_observations` terakhir di `station_me48.db`.
-        2. **Splicing String:** Grup cuaca/awan pada string `encoded_metar` dan `encoded_synop` lama disambung otomatis dengan nilai suhu dan tekanan baru dari model hibrida.
-        3. **Wind Calm:** Angin selalu dikunci pada `00000KT` (kecepatan 0 knot, arah 0 derajat).
-        4. **Curah Hujan:** Otomatis bernilai `0.0 mm` pada jam sinoptik (`00, 03, 06, 09, 12, 15, 18, 21 UTC`), dan `null` pada jam lainnya.
+1. **Carry-Over Otomatis:** Mengambil template visual (awan & jarak pandang) dari record `me48_observations` terakhir di `station_me48.db`.
+2. **Splicing String:** Grup cuaca/awan pada string `encoded_metar` dan `encoded_synop` lama disambung otomatis dengan nilai suhu dan tekanan baru dari model hibrida.
+3. **Wind Calm:** Angin selalu dikunci pada `00000KT` (kecepatan 0 knot, arah 0 derajat).
+4. **Curah Hujan:** Otomatis bernilai `0.0 mm` pada jam sinoptik (`00, 03, 06, 09, 12, 15, 18, 21 UTC`), dan `null` pada jam lainnya.
         """)
 
 # ==============================================================================
