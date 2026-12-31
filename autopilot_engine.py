@@ -83,7 +83,7 @@ def splice_metar(
   return (
       f"METAR WAGB {day_str}{time_str} {wind_str} {visual_part} {temp_dew_str}"
       f" {qnh_str} NOSIG="
-  )  )
+  ) 
 
 
 def splice_synop(
