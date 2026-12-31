@@ -51,7 +51,6 @@ DEFAULT_FALLBACK_RECORD = {
     ),
 }
 
-
 def splice_metar(
     prev_metar: str,
     now_utc: datetime,
@@ -74,12 +73,17 @@ def splice_metar(
   match = re.search(
       r"\b\d{5}(?:G\d{2})?KT\s+(.+?)\s+(?:M?\d{2}/M?\d{2})\b", prev_metar or ""
   )
-  visual_part = match.group(1).strip() if match else "8000 FEW015"
+  visual_raw = match.group(1).strip() if match else "8000 FEW015"
+
+  # Pastikan tidak ada kode RE (Recent Weather) yang tertinggal di tengah
+  re_pattern = re.compile(r"^RE[A-Z]{2,6}$")
+  visual_tokens = [tok for tok in visual_raw.split() if not re_pattern.match(tok)]
+  visual_part = " ".join(visual_tokens) if visual_tokens else "8000 FEW015"
 
   return (
       f"METAR WAGB {day_str}{time_str} {wind_str} {visual_part} {temp_dew_str}"
       f" {qnh_str} NOSIG="
-  )
+  )  )
 
 
 def splice_synop(

@@ -64,6 +64,7 @@ def round_metar_temp(temp_c: Any) -> str:
     return f"M{abs(rounded):02d}"
   return f"{abs(rounded):02d}"
 
+
 def convert_ww_to_metar(
     ww_code: Any, visibility_m: Optional[float] = 9999.0
 ) -> str:
@@ -209,6 +210,7 @@ def convert_ww_to_metar(
 
   return ""
 
+
 def convert_synop_to_metar_peraturan(
     obs_date: Any,
     obs_hour: Any,
@@ -261,8 +263,19 @@ def convert_synop_to_metar_peraturan(
   v_num = _safe_float(visibility_m, default=9999.0)
 
   # 4. Present Weather (Section A.9 & WMO Table 4678)
-  v_num = _safe_float(visibility_m, default=9999.0)
-  wx_str = convert_ww_to_metar(ww_code, visibility_m=v_num)
+  # Pisahkan grup Recent Weather (RE...) agar diletakkan di akhir sebelum "="
+  wx_raw = convert_ww_to_metar(ww_code, visibility_m=v_num)
+  re_pattern = re.compile(r"^RE[A-Z]{2,6}$")
+  present_wx_tokens = []
+  recent_wx_tokens = []
+  for tok in wx_raw.split():
+    if re_pattern.match(tok):
+      recent_wx_tokens.append(tok)
+    else:
+      present_wx_tokens.append(tok)
+
+  wx_str = " ".join(present_wx_tokens)
+  recent_wx_str = " ".join(recent_wx_tokens)
 
   # 5. Cloud Layers / Vertical Visibility (Section A.10)
   cloud_tokens = []
@@ -337,48 +350,3 @@ def convert_synop_to_metar_peraturan(
       cloud_part,
       temp_part,
       qnh_part,
-      "NOSIG=",
-  ]
-
-  encoded_metar = " ".join([t for t in tokens if t])
-
-  # WMO Bulletin Header: SAID40 for routine METAR, SPID40 for SPECI
-  bulletin_prefix = "SPID40" if is_speci else "SAID40"
-  bulletin_with_header = (
-      f"{bulletin_prefix} {station_icao} {ts_code}\n{encoded_metar}"
-  )
-
-  return encoded_metar, bulletin_with_header
-
-translate_ww_to_metar = convert_ww_to_metar
-
-def get_safe_metar_iso_timestamp(
-    metar_text: str, obs_date_obj: datetime.date
-) -> str:
-  match = re.search(r"\b(\d{2})(\d{2})(\d{2})Z\b", metar_text)
-  if not match:
-    # Fallback jika sandi tidak memiliki grup waktu standar
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:00Z")
-
-  day = int(match.group(1))
-  hour = int(match.group(2))
-  minute = int(match.group(3))
-
-  year = obs_date_obj.year
-  month = obs_date_obj.month
-
-  # Penyesuaian jika terjadi pergantian bulan
-  if obs_date_obj.day >= 28 and day == 1:
-    if month == 12:
-      month = 1
-      year += 1
-    else:
-      month += 1
-  elif obs_date_obj.day == 1 and day >= 28:
-    if month == 1:
-      month = 12
-      year -= 1
-    else:
-      month -= 1
-
-  return f"{year:04d}-{month:02d}-{day:02d}T{hour:02d}:{minute:02d}:00Z"

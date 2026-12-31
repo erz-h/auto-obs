@@ -43,8 +43,9 @@ def verify_api_key(x_api_key: str = Header(default="")) -> str:
 
 # --- HELPER DATABASE ---
 def _connect_db() -> sqlite3.Connection:
-  conn = sqlite3.connect(DB_PATH, timeout=10)
+  conn = sqlite3.connect(DB_PATH, timeout=30.0)
   conn.execute("PRAGMA journal_mode=WAL;")
+  conn.execute("PRAGMA synchronous=NORMAL;")
   conn.row_factory = sqlite3.Row
   return conn
 
@@ -160,7 +161,8 @@ def get_latest_metar(limit: int = Query(default=10, ge=1, le=100)):
     with _connect_db() as conn:
       cursor = conn.cursor()
       cursor.execute(
-          "SELECT * FROM metar_logs ORDER BY bulletin_ts DESC LIMIT ?", (limit,)
+          "SELECT * FROM metar_logs ORDER BY bulletin_timestamp DESC LIMIT ?",
+          (limit,),
       )
       rows = [dict(r) for r in cursor.fetchall()]
     return {"count": len(rows), "data": rows}

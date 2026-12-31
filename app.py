@@ -483,8 +483,8 @@ with tab_input:
       )
       cloud_high_cover_oktas = st.selectbox(
           "NCH",
-          options=["/", "0", "1", "2", "3", "4", "5", "6", "7", "8"],
-          index=None,
+          options=list(LAYER_OKTAS.keys()),
+          format_func=lambda x: LAYER_OKTAS.get(x, ""),
       )
 
       st.caption("Layer 1 (Utama)")
@@ -557,7 +557,7 @@ with tab_input:
     with col_land:
       st.markdown("`TANAH`")
       land_cond = st.selectbox(
-          "Keadaan Tanah", options=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], index=None
+          "Keadaan Tanah", options=[0, 1, 2], index=None
       )
       land_note = st.text_input("Catatan Tanah", value="")
 
