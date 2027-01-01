@@ -159,13 +159,47 @@ def render_data_manager():
           ascending=(sort_order == "Terlama ke Terbaru (ASC)"),
       )
 
+    # --- Hitung akumulasi hujan 6 / 12 / 24 jam dari df_all ---
+    df_rain = df_all.copy()
+    df_rain["ts"] = pd.to_datetime(
+        df_rain["data_timestamp"], utc=True, errors="coerce"
+    )
+    df_rain["rain"] = pd.to_numeric(
+        df_rain["rainfall_last_mm"], errors="coerce"
+    ).fillna(0.0)
+
+    latest_ts = df_rain["ts"].max()
+    if pd.notna(latest_ts):
+      rain_6h = df_rain.loc[
+          (df_rain["ts"] > latest_ts - pd.Timedelta(hours=6))
+          & (df_rain["ts"] <= latest_ts),
+          "rain",
+      ].sum()
+      rain_12h = df_rain.loc[
+          (df_rain["ts"] > latest_ts - pd.Timedelta(hours=12))
+          & (df_rain["ts"] <= latest_ts),
+          "rain",
+      ].sum()
+      rain_24h = df_rain.loc[
+          (df_rain["ts"] > latest_ts - pd.Timedelta(hours=24))
+          & (df_rain["ts"] <= latest_ts),
+          "rain",
+      ].sum()
+    else:
+      rain_6h = rain_12h = rain_24h = 0.0
+
+    # Baris 1: Ringkasan data & tombol ekspor
     col_s1, col_s2, col_s3, col_s4 = st.columns(4)
     col_s1.metric("Baris Terpilih", len(df_filtered))
     col_s2.metric("Total Arsip DB", len(df_all))
     latest_rain = latest.get("rainfall_last_mm")
     col_s3.metric(
         "Curah Hujan Terakhir",
-        f"{latest_rain} mm" if pd.notnull(latest_rain) else "0.0 mm / null",
+        (
+            f"{float(latest_rain):.1f} mm"
+            if pd.notnull(latest_rain)
+            else "0.0 mm / null"
+        ),
     )
     with col_s4:
       st.write("")
@@ -176,6 +210,12 @@ def render_data_manager():
           mime="text/csv",
           use_container_width=True,
       )
+
+    # Baris 2: Akumulasi Curah Hujan (berdasarkan timestamp terbaru)
+    col_r1, col_r2, col_r3 = st.columns(3)
+    col_r1.metric("Akumulasi 6 Jam Terakhir", f"{rain_6h:.1f} mm")
+    col_r2.metric("Akumulasi 12 Jam Terakhir", f"{rain_12h:.1f} mm")
+    col_r3.metric("Akumulasi 24 Jam Terakhir", f"{rain_24h:.1f} mm")
 
     column_labels = {
         "data_timestamp": "Timestamp UTC",
