@@ -1,12 +1,15 @@
 import os
+import threading
+import time
 from dotenv import load_dotenv
 import streamlit as st
 
-from api_client import get_api_headers
+from api_client import fetch_sent_metar_from_web, get_api_headers
 from auth import get_bmkg_credentials, is_jwt_expired, load_stored_tokens
 from autopilot_engine import BMKGAutopilot
 from data_manager import render_data_manager
 from data_model import STATION_LAT, STATION_LON
+from db import log_metar_bulletin
 from tab_autopilot import render_tab_autopilot
 from tab_evaporation import render_tab_evaporation
 from tab_input_me48 import render_tab_input
@@ -36,6 +39,33 @@ def get_autopilot_engine() -> BMKGAutopilot:
   return BMKGAutopilot()
 
 autopilot = get_autopilot_engine()
+
+# --- BACKGROUND AUTO-SYNC METAR (TIAP 15 MENIT) ---
+@st.cache_resource
+def start_metar_auto_sync(interval_seconds: int = 900):
+  """Menarik METAR dari web di background tanpa menghapus data lama di SQLite."""
+  def _worker():
+    while True:
+      try:
+        ok, items, _ = fetch_sent_metar_from_web()
+        if ok:
+          for item in items:
+            log_metar_bulletin(
+                bulletin_ts=item["bulletin_ts"],
+                metar_code=item["sandi"],
+                wmo_bulletin=item["raw"],
+                sent_status=int(item.get("sent_status", 1)),
+                station_icao=item.get("station_icao", "WAGB"),
+            )
+      except Exception:
+        pass
+      time.sleep(interval_seconds)
+
+  t = threading.Thread(target=_worker, daemon=True)
+  t.start()
+  return t
+
+start_metar_auto_sync(900)
 
 # --- SIDEBAR: AUTHORIZATION ---
 st.sidebar.header("Station Authorization")

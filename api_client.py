@@ -1,19 +1,22 @@
 """api_client.py
 
-HTTP client for BMKGSoft REST endpoints (/preview, /entry, /gts).
-Features bidirectional HTTP method fallback, robust payload sanitization,
-and safe header construction.
+HTTP client for BMKGSoft REST endpoints (/preview, /entry, /gts)
+and stamet-beringin METAR API endpoint (/api/metar/sent).
 """
 
 import os
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+from dotenv import load_dotenv
 import requests
 
+load_dotenv()
+
 BASE_URL = "https://bmkgsatu.bmkg.go.id/api/v21"
+DEFAULT_WEB_METAR_URL = "https://stamet-beringin.bmkg.go.id/api/metar/sent"
 STATION_ID = int(os.getenv("BMKG_STATION_ID", "54"))
 PRIMARY_SYNOP_HOURS = {0, 3, 6, 9, 12, 15, 18, 21}
 
-# Kolom internal aplikasi / database lokal yang dilarang dikirim ke server API
+# Kolom internal aplikasi / database lokal yang tidak dikirim ke server API BMKGSoft
 EXCLUDED_PAYLOAD_KEYS = {
     "rainfall_indicator_ir",
     "edited_encoded_synop",
@@ -90,14 +93,12 @@ def submit_observation_entry(
   try:
     res = primary_method(url, json=clean_payload, headers=headers, timeout=15)
 
-    # Jika metode utama ditolak (misal slot butuh POST bukan PUT atau sebaliknya)
     if res.status_code not in (200, 201):
       res_fallback = fallback_method(
           url, json=clean_payload, headers=headers, timeout=15
       )
       if res_fallback.status_code in (200, 201):
         return True, res_fallback.status_code, res_fallback.text
-      # Kembalikan status dari percobaan pertama jika fallback juga gagal
       return False, res.status_code, res.text
 
     return True, res.status_code, res.text
@@ -131,3 +132,78 @@ def broadcast_to_gts(
     return False, f"Server menolak ({res.status_code}): {res.text}"
   except Exception as e:
     return False, f"Koneksi GTS terputus: {e}"
+
+
+def fetch_observation_entry(
+    iso_timestamp: str,
+    headers: Dict[str, str],
+) -> Tuple[Optional[Dict[str, Any]], int, str]:
+  """Mengambil data observasi ME-48 yang sudah ada di server BMKGSoft."""
+  url = f"{BASE_URL}/sinoptik/entry/station/{STATION_ID}/date/{iso_timestamp}"
+
+  try:
+    res = requests.get(url, headers=headers, timeout=12)
+    if res.status_code == 200:
+      body = res.json()
+      data = body.get("data") if isinstance(body, dict) else None
+      if not data or not isinstance(data.get("manual_entry"), dict):
+        return (
+            None,
+            res.status_code,
+            "Data manual_entry belum tersedia di server.",
+        )
+      return data, res.status_code, ""
+    if res.status_code == 404:
+      return None, res.status_code, "Belum ada data pada jam tersebut."
+    if res.status_code in (401, 403):
+      return (
+          None,
+          res.status_code,
+          f"Sesi ditolak ({res.status_code}): Token kedaluwarsa atau cookie"
+          " Cloudflare tidak valid.",
+      )
+    return None, res.status_code, res.text
+  except Exception as e:
+    return None, 0, str(e)
+
+
+def fetch_sent_metar_from_web(
+    timeout: int = 12,
+) -> Tuple[bool, List[Dict[str, Any]], str]:
+  """Mengambil daftar METAR terkirim dari endpoint website stamet-beringin."""
+  load_dotenv()
+  url = os.getenv("WEB_METAR_API_URL", DEFAULT_WEB_METAR_URL).strip()
+  token = (
+      os.getenv("WEB_METAR_TOKEN")
+      or os.getenv("WEATHER_STATION_TOKEN")
+      or ""
+  ).strip()
+
+  headers = {
+      "Accept": "application/json",
+      "User-Agent": "AeroMet-Station/1.0",
+  }
+  if token:
+    headers["Authorization"] = f"Bearer {token}"
+
+  try:
+    res = requests.get(url, headers=headers, timeout=timeout)
+    if res.status_code != 200:
+      return False, [], f"HTTP {res.status_code}: {res.text[:200]}"
+
+    body = res.json()
+    if not body.get("ok"):
+      msg = body.get("message", "Respons API mengembalikan ok=False.")
+      return False, [], str(msg)
+
+    items = body.get("items")
+    if not items and isinstance(body.get("latest"), dict):
+      items = [body["latest"]]
+
+    valid_items = [
+        it for it in (items or [])
+        if isinstance(it, dict) and it.get("bulletin_ts") and it.get("sandi")
+    ]
+    return True, valid_items, ""
+  except Exception as e:
+    return False, [], str(e)

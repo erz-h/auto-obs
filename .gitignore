@@ -1,12 +1,26 @@
-# Sensitive environment variables
+# Sensitive environment variables & auth token cache
 .env
+.env.*
+*token*.json
+*session*.json
+*cookies*.json
+auth_cache*
+.playwright/
+user_data/
 
-# Local SQLite Database
+# Local SQLite Database (termasuk file WAL & shared memory)
 station_me48.db
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
+
+# Generated reports & local datalogs
+reports/
+Datalog_Stasiun_Terpadu/
 
 # Python cached files & virtual environments
 __pycache__/
-*.pyc
+*.py[cod]
 .venv/
 venv/

@@ -10,7 +10,8 @@ import pandas as pd
 import streamlit as st
 
 from acs_reporter import ACSGenerator
-from db import DB_PATH, get_db_connection, get_historical_records
+from api_client import fetch_sent_metar_from_web
+from db import DB_PATH, get_db_connection, get_historical_records, log_metar_bulletin
 from fklim import generate_climat_from_fklim, generate_fklim71
 from synop_monthly_report import (
     SynopMonthlyReport,
@@ -248,6 +249,31 @@ def render_data_manager():
         "Riwayat seluruh buletin METAR (:00, :30, dan SPECI) yang disiarkan ke"
         " GTS BMKG."
     )
+
+    if st.button(
+        "🔄 Sinkronisasi METAR dari Web (stamet-beringin)",
+        use_container_width=True,
+    ):
+      with st.spinner("Mengambil data METAR terkirim dari website..."):
+        ok, items, err = fetch_sent_metar_from_web()
+        if ok:
+          count = 0
+          for item in items:
+            log_metar_bulletin(
+                bulletin_ts=item["bulletin_ts"],
+                metar_code=item["sandi"],
+                wmo_bulletin=item["raw"],
+                sent_status=int(item.get("sent_status", 1)),
+                station_icao=item.get("station_icao", "WAGB"),
+            )
+            count += 1
+          st.success(
+              f"✅ {count} data METAR berhasil disinkronkan ke database lokal!"
+          )
+          st.rerun()
+        else:
+          st.error(f"Gagal mengambil METAR dari website: {err}")
+
     try:
       with get_db_connection() as conn:
         df_metar_logs = pd.read_sql_query(
