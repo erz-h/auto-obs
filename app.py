@@ -533,7 +533,7 @@ with tab_input:
     with col_evap:
       st.markdown("`PENGUAPAN`")
       evaporation_24hours_mm_eee = st.number_input(
-          "Penguapan 24 Jam (mm)", min_value=0.0, step=0.1, value=None
+          "Penguapan 24 Jam (mm)", min_value=0.0, step=0.1, value=None, format="%.1f",
       )
       evaporation_eq_indicator_ie = st.selectbox(
           "Indikator Alat (iE)",
@@ -635,12 +635,9 @@ with tab_input:
         "cloud_low_dir_1": to_int_or_none(cloud_low_dir_1),
         "cloud_low_dir_2": to_int_or_none(cloud_low_dir_2),
         "cloud_low_dir_3": to_int_or_none(cloud_low_dir_3),
-        "cloud_elevation_angle_ec_1": to_float_or_none(
-            cloud_elevation_angle_ec_1
-        ),
-        "cloud_elevation_angle_ec_2": to_float_or_none(
-            cloud_elevation_angle_ec_2
-        ),
+        "cloud_elevation_angle_ec_1": to_int_or_none(cloud_elevation_angle_ec_1),
+        "cloud_elevation_angle_ec_2": to_int_or_none(cloud_elevation_angle_ec_2),
+
         "cloud_low_dir_true_da_1": to_int_or_none(cloud_low_dir_true_da_1),
         "cloud_low_dir_true_da_2": to_int_or_none(cloud_low_dir_true_da_2),
         "cloud_med_type_cm": to_str_or_empty(cloud_med_type_cm),
@@ -669,9 +666,9 @@ with tab_input:
             evaporation_24hours_mm_eee
         ),
         "evaporation_eq_indicator_ie": (
-            to_str_or_empty(evaporation_eq_indicator_ie)
-            if evaporation_eq_indicator_ie is not None
-            else None
+        int(evaporation_eq_indicator_ie)
+        if evaporation_eq_indicator_ie is not None and str(evaporation_eq_indicator_ie).strip() != ""
+        else None
         ),
         "land_cond": to_int_or_none(land_cond),
         "land_note": to_str_or_empty(land_note),
