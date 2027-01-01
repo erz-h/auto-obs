@@ -1009,16 +1009,17 @@ def render_tab_input(req_headers: dict):
   st.session_state.setdefault("gts_synop_text", "")
   st.session_state.setdefault("gts_metar_text", "")
 
-  tab_synop, tab_metar = st.tabs(["Sandi SYNOP Resmi", "Generator METAR (WAGB)"])
+  col_synop, col_metar = st.columns(2, gap="large")
 
-  with tab_synop:
+  with col_synop:
+    st.markdown("### 📡 Sandi SYNOP Resmi")
     st.text_area(
         "Sandi SYNOP (Ready to Broadcast)",
         key="gts_synop_text",
         height=130,
         placeholder="Klik tombol '⚡ Generate Sandi' di atas...",
     )
-    if st.button("🚀 Broadcast SYNOP ke GTS"):
+    if st.button("🚀 Broadcast SYNOP ke GTS", use_container_width=True):
       text_synop = st.session_state.get("gts_synop_text", "")
       if not text_synop:
         st.error("Teks SYNOP kosong. Klik generate terlebih dahulu.")
@@ -1029,14 +1030,15 @@ def render_tab_input(req_headers: dict):
         else:
           st.error(f"❌ {msg}")
 
-  with tab_metar:
+  with col_metar:
+    st.markdown("### ✈️ Generator METAR (WAGB)")
     st.text_area(
         "Sandi METAR",
         key="gts_metar_text",
         height=130,
         placeholder="Klik tombol '⚡ Generate Sandi' di atas...",
     )
-    if st.button("🚀 Broadcast METAR ke GTS"):
+    if st.button("🚀 Broadcast METAR ke GTS", use_container_width=True):
       text_metar = st.session_state.get("gts_metar_text", "")
       if not text_metar:
         st.error("Teks METAR kosong. Klik generate terlebih dahulu.")

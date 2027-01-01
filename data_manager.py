@@ -21,12 +21,38 @@ from synop_monthly_report import (
     plot_synoptic_wind_rose,
     plot_temperature_and_rain,
 )
+from weather_utils import compute_psychrometric_rh, derive_dew_point
 
 PRIMARY_SYNOP_HOURS = {"00", "03", "06", "09", "12", "15", "18", "21"}
 
+ME48_PREVIEW_LABELS = {
+    "data_timestamp": "Timestamp UTC",
+    "temp_drybulb_c_tttttt": "TT (°C)",
+    "temp_wetbulb_c": "Tw (°C)",
+    "temp_dewpoint_c_tdtdtd": "Td (°C)",
+    "relative_humidity_pc": "RH (%)",
+    "pressure_qfe_mb_derived": "QFE (mb)",
+    "pressure_qff_mb_derived": "QFF (mb)",
+    "wind_speed_ff": "Angin (kt)",
+    "wind_dir_deg_dd": "Arah (°)",
+    "rainfall_last_mm": "Hujan (mm)",
+    "visibility_vv": "Vis (km)",
+    "cloud_cover_oktas_m": "N (oktas)",
+    "present_weather_ww": "ww",
+    "past_weather_w1": "W1",
+    "past_weather_w2": "W2",
+    "temp_max_c_txtxtx": "Tx (°C)",
+    "temp_min_c_tntntn": "Tn (°C)",
+    "cloud_low_type_cl": "CL",
+    "cloud_med_type_cm": "CM",
+    "cloud_high_type_ch": "CH",
+    "evaporation_24hours_mm_eee": "Evap (mm)",
+    "synced_to_bmkg": "Synced",
+}
+
 
 # ==============================================================================
-# HELPER PENGUKURAN PANCI EVAPORASI
+# HELPER PENGUKURAN PANCI EVAPORASI & SUMBER LOG
 # ==============================================================================
 def compute_pan_evaporation(
     df_input: pd.DataFrame, prev_month_last_scale2: float = 20.0
@@ -60,6 +86,77 @@ def compute_pan_evaporation(
   return df
 
 
+def _format_metar_source_label(source_val: object, row: pd.Series) -> str:
+  """Memetakan kolom source dari DB ke label UI, dengan fallback heuristik."""
+  norm = str(source_val or "").strip().lower()
+  if norm == "web":
+    return "🌐 Web / Sync"
+  if norm == "local":
+    return "🖥️ Lokal / Inputan"
+
+  raw_wmo = str(row.get("wmo_bulletin") or "").upper()
+  code = str(row.get("metar_code") or "").upper()
+  combined = f"{raw_wmo} {code}"
+  if (
+      "[WEB]" in combined
+      or "STAMET-BERINGIN" in combined
+      or "SOURCE=WEB" in combined
+      or ("SAID40" in raw_wmo and "NOSIG=" in code and "\n" in raw_wmo)
+  ):
+    return "🌐 Web / Sync"
+  return "🖥️ Lokal / Inputan"
+
+
+def _enrich_me48_preview(df: pd.DataFrame) -> pd.DataFrame:
+  """Melengkapi Td/RH kosong dan merapikan kolom preview ME-48."""
+  out = df.copy()
+
+  tt = pd.to_numeric(out.get("temp_drybulb_c_tttttt"), errors="coerce")
+  tw = pd.to_numeric(out.get("temp_wetbulb_c"), errors="coerce")
+  qff = pd.to_numeric(
+      out.get("pressure_qff_mb_derived"), errors="coerce"
+  ).fillna(1013.25)
+
+  if "temp_dewpoint_c_tdtdtd" not in out.columns:
+    out["temp_dewpoint_c_tdtdtd"] = np.nan
+  td_col = pd.to_numeric(out["temp_dewpoint_c_tdtdtd"], errors="coerce")
+
+  if "relative_humidity_pc" not in out.columns:
+    out["relative_humidity_pc"] = np.nan
+  rh_col = pd.to_numeric(out["relative_humidity_pc"], errors="coerce")
+
+  for idx in out.index:
+    t_val, w_val, p_val = tt.loc[idx], tw.loc[idx], qff.loc[idx]
+    if pd.notna(t_val) and pd.notna(w_val):
+      if pd.isna(td_col.loc[idx]):
+        td_col.loc[idx] = derive_dew_point(
+            float(t_val), float(w_val), float(p_val)
+        )
+      if pd.isna(rh_col.loc[idx]):
+        rh_col.loc[idx] = compute_psychrometric_rh(
+            float(t_val), float(w_val), float(p_val)
+        )
+
+  out["temp_dewpoint_c_tdtdtd"] = td_col
+  out["relative_humidity_pc"] = rh_col
+
+  if "synced_to_bmkg" in out.columns:
+    out["synced_to_bmkg"] = out["synced_to_bmkg"].map(
+        lambda v: "✅ Ya" if int(v or 0) == 1 else "⏳ Lokal"
+    )
+
+  valid_cols = [c for c in ME48_PREVIEW_LABELS if c in out.columns]
+  return out[valid_cols].rename(columns=ME48_PREVIEW_LABELS)
+
+
+def _format_synop_hour_badge(ts_val: object) -> str:
+  ts_str = str(ts_val or "")
+  hh = ts_str[11:13] if len(ts_str) >= 13 else ""
+  if hh in PRIMARY_SYNOP_HOURS:
+    return f"Jam Sinoptik ({hh} UTC)"
+  return f"Jam Antara ({hh or '--'} UTC)"
+
+
 # ==============================================================================
 # MAIN RENDER FUNCTION (SUB-TABS MANAGEMENT)
 # ==============================================================================
@@ -79,6 +176,8 @@ def render_data_manager():
       "📊 Analisis Lanjutan (ACS / F-Met)",
   ])
 
+  today = datetime.now().date()
+
   # --------------------------------------------------------------------------
   # SUB-TAB 1: OBSERVASI ME-48
   # --------------------------------------------------------------------------
@@ -92,26 +191,30 @@ def render_data_manager():
 
     if not df_all.empty:
       latest = df_all.iloc[0]
+      ts_latest = latest.get("data_timestamp", "-")
+      sync_status = (
+          "✅ Synced ke BMKGSoft"
+          if latest.get("synced_to_bmkg") == 1
+          else "⏳ Belum Sync / Lokal"
+      )
+      hour_badge = _format_synop_hour_badge(ts_latest)
+
       col_meta1, col_meta2 = st.columns(2)
       with col_meta1:
-        st.markdown(
-            f"**Timestamp Acuan**: `{latest.get('data_timestamp', '-')}`"
-        )
+        st.markdown(f"**Timestamp Acuan**: `{ts_latest}` · `{hour_badge}`")
         st.code(
             latest.get("encoded_metar") or "[Belum ada encoded_metar]",
             language="text",
         )
       with col_meta2:
-        sync_status = (
-            "✅ Synced ke BMKGSoft"
-            if latest.get("synced_to_bmkg") == 1
-            else "💾 Tersimpan Lokal"
-        )
         st.markdown(f"**Status Transmisi**: `{sync_status}`")
-        st.code(
-            latest.get("encoded_synop") or "[Belum ada encoded_synop]",
-            language="text",
+        synop_val = latest.get("encoded_synop")
+        synop_display = (
+            synop_val
+            if (pd.notna(synop_val) and str(synop_val).strip())
+            else "[Tidak ada SYNOP tersimpan / jam non-sinoptik]"
         )
+        st.code(synop_display, language="text")
     else:
       st.warning("Tabel `me48_observations` masih kosong.")
       return
@@ -119,7 +222,6 @@ def render_data_manager():
     st.divider()
     st.markdown("##### 2. Filter & Ekspor Riwayat Observasi")
 
-    today = datetime.now().date()
     col_f1, col_f2, col_f3, col_f4 = st.columns([1, 1, 1.2, 1])
     with col_f1:
       start_date = st.date_input(
@@ -144,10 +246,7 @@ def render_data_manager():
         start_date=str(start_date), end_date=str(end_date)
     )
 
-    if (
-        export_mode == "Khusus Jam Sinoptik (3-Jaman)"
-        and not df_filtered.empty
-    ):
+    if export_mode == "Khusus Jam Sinoptik (3-Jaman)" and not df_filtered.empty:
       df_filtered = df_filtered[
           df_filtered["data_timestamp"]
           .str.slice(11, 13)
@@ -189,7 +288,6 @@ def render_data_manager():
     else:
       rain_6h = rain_12h = rain_24h = 0.0
 
-    # Baris 1: Ringkasan data & tombol ekspor
     col_s1, col_s2, col_s3, col_s4 = st.columns(4)
     col_s1.metric("Baris Terpilih", len(df_filtered))
     col_s2.metric("Total Arsip DB", len(df_all))
@@ -212,33 +310,27 @@ def render_data_manager():
           use_container_width=True,
       )
 
-    # Baris 2: Akumulasi Curah Hujan (berdasarkan timestamp terbaru)
     col_r1, col_r2, col_r3 = st.columns(3)
     col_r1.metric("Akumulasi 6 Jam Terakhir", f"{rain_6h:.1f} mm")
     col_r2.metric("Akumulasi 12 Jam Terakhir", f"{rain_12h:.1f} mm")
     col_r3.metric("Akumulasi 24 Jam Terakhir", f"{rain_24h:.1f} mm")
 
-    column_labels = {
-        "data_timestamp": "Timestamp UTC",
-        "temp_drybulb_c_tttttt": "TT (°C)",
-        "temp_wetbulb_c": "Tw (°C)",
-        "temp_dewpoint_c_tdtdtd": "Td (°C)",
-        "relative_humidity_pc": "RH (%)",
-        "pressure_qfe_mb_derived": "QFE (mb)",
-        "pressure_qff_mb_derived": "QFF (mb)",
-        "wind_speed_ff": "Angin (kt)",
-        "wind_dir_deg_dd": "Arah (°)",
-        "rainfall_last_mm": "Hujan (mm)",
-        "visibility_vv": "Vis (km)",
-        "cloud_cover_oktas_m": "N (oktas)",
-        "encoded_metar": "Sandi METAR",
-    }
-    valid_cols = [c for c in column_labels if c in df_filtered.columns]
     st.dataframe(
-        df_filtered[valid_cols].rename(columns=column_labels),
+        _enrich_me48_preview(df_filtered),
         use_container_width=True,
         hide_index=True,
     )
+
+    raw_cols = [
+        c
+        for c in ["data_timestamp", "encoded_synop", "encoded_metar"]
+        if c in df_filtered.columns
+    ]
+    if raw_cols:
+      with st.expander("📜 Lihat Sandi Mentah (SYNOP & METAR)", expanded=False):
+        st.dataframe(
+            df_filtered[raw_cols], use_container_width=True, hide_index=True
+        )
 
   # --------------------------------------------------------------------------
   # SUB-TAB 2: LOG TRANSMISI METAR (:00 & :30)
@@ -265,6 +357,7 @@ def render_data_manager():
                 wmo_bulletin=item["raw"],
                 sent_status=int(item.get("sent_status", 1)),
                 station_icao=item.get("station_icao", "WAGB"),
+                source="web",
             )
             count += 1
           st.success(
@@ -276,35 +369,70 @@ def render_data_manager():
 
     try:
       with get_db_connection() as conn:
+        metar_cols = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(metar_logs)").fetchall()
+        }
+        source_expr = (
+            "COALESCE(NULLIF(source, ''), 'local') AS source"
+            if "source" in metar_cols
+            else "NULL AS source"
+        )
         df_metar_logs = pd.read_sql_query(
-            """SELECT 
+            f"""SELECT
                     bulletin_timestamp,
                     station_icao,
+                    {source_expr},
                     metar_code,
                     CASE WHEN sent_to_gts = 1 THEN '✅ Terkirim (200 OK)' ELSE '❌ Gagal Siar' END AS status_gts,
                     wmo_bulletin,
                     created_at
-                FROM metar_logs 
+                FROM metar_logs
                 ORDER BY bulletin_timestamp DESC LIMIT 150""",
             conn,
         )
       if not df_metar_logs.empty:
-        col_m1, col_m2 = st.columns([3, 1])
-        col_m1.metric("Total Buletin Tercatat", len(df_metar_logs))
-        with col_m2:
-          st.write("")
+        df_metar_logs["sumber"] = [
+            _format_metar_source_label(row["source"], row)
+            for _, row in df_metar_logs.iterrows()
+        ]
+
+        filter_src = st.radio(
+            "Filter Sumber Log",
+            ["Semua", "🌐 Web / Sync", "🖥️ Lokal / Inputan"],
+            horizontal=True,
+            key="metar_src_filter",
+        )
+        df_metar_view = (
+            df_metar_logs
+            if filter_src == "Semua"
+            else df_metar_logs[df_metar_logs["sumber"] == filter_src]
+        )
+
+        col_m1, col_m2, col_m3, col_m4 = st.columns([1.2, 1, 1, 1])
+        col_m1.metric("Total Buletin Tercatat", len(df_metar_view))
+        col_m2.metric(
+            "Dari Web / Sync",
+            int((df_metar_logs["sumber"] == "🌐 Web / Sync").sum()),
+        )
+        col_m3.metric(
+            "Dari Lokal / Inputan",
+            int((df_metar_logs["sumber"] == "🖥️ Lokal / Inputan").sum()),
+        )
+        with col_m4:
           st.download_button(
               "📥 Ekspor Log METAR (.csv)",
-              df_metar_logs.to_csv(index=False).encode("utf-8"),
+              df_metar_view.to_csv(index=False).encode("utf-8"),
               f"metar_logs_{today}.csv",
               "text/csv",
               use_container_width=True,
           )
 
         st.dataframe(
-            df_metar_logs[[
+            df_metar_view[[
                 "bulletin_timestamp",
                 "station_icao",
+                "sumber",
                 "metar_code",
                 "status_gts",
                 "created_at",
@@ -312,6 +440,7 @@ def render_data_manager():
             column_config={
                 "bulletin_timestamp": "Waktu Buletin (UTC)",
                 "station_icao": "ICAO",
+                "sumber": "Sumber",
                 "metar_code": "Sandi METAR",
                 "status_gts": "Status GTS",
                 "created_at": "Waktu Sistem Lokal",
@@ -555,7 +684,9 @@ def render_data_manager():
           extremes_df = reporter.build_monthly_extremes(daily_df, raw_df)
           st.success(f"Berhasil merangkum {len(raw_df)} observasi sinoptik!")
 
-          if st.button("💾 Ekspor Paket Laporan (Excel & 4 Grafik PNG 300 DPI)"):
+          if st.button(
+              "💾 Ekspor Paket Laporan (Excel & 4 Grafik PNG 300 DPI)"
+          ):
             with st.spinner("Merender berkas Excel & Grafik..."):
               generate_synoptic_monthly_package(rep_year, rep_month)
             st.success(

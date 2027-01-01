@@ -9,7 +9,7 @@ from auth import get_bmkg_credentials, is_jwt_expired, load_stored_tokens
 from autopilot_engine import BMKGAutopilot
 from data_manager import render_data_manager
 from data_model import STATION_LAT, STATION_LON
-from db import log_metar_bulletin
+from db import init_db, log_metar_bulletin
 from tab_autopilot import render_tab_autopilot
 from tab_evaporation import render_tab_evaporation
 from tab_input_me48 import render_tab_input
@@ -33,39 +33,60 @@ if os.path.exists(css_path):
   with open(css_path, encoding="utf-8") as f:
     st.markdown(f"<style>{f.read()}</style>", unsafe_allow_html=True)
 
+# --- DATABASE INIT ---
+init_db()
+
+
 # --- SINGLETON AUTOPILOT ENGINE ---
 @st.cache_resource
 def get_autopilot_engine() -> BMKGAutopilot:
   return BMKGAutopilot()
 
+
 autopilot = get_autopilot_engine()
 
-# --- BACKGROUND AUTO-SYNC METAR (TIAP 15 MENIT) ---
+
+# --- BACKGROUND AUTO-SYNC METAR (TIAP 15 MENIT, OFFSET +15s) ---
 @st.cache_resource
-def start_metar_auto_sync(interval_seconds: int = 900):
-  """Menarik METAR dari web di background tanpa menghapus data lama di SQLite."""
+def start_metar_auto_sync(
+    interval_seconds: int = 900, offset_seconds: int = 15
+):
+  """Menarik METAR dari web di background dengan penanda source='web'."""
+
+  def _sync_once():
+    try:
+      ok, items, _ = fetch_sent_metar_from_web()
+      if ok:
+        for item in items:
+          log_metar_bulletin(
+              bulletin_ts=item["bulletin_ts"],
+              metar_code=item["sandi"],
+              wmo_bulletin=item["raw"],
+              sent_status=int(item.get("sent_status", 1)),
+              station_icao=item.get("station_icao", "WAGB"),
+              source="web",
+          )
+    except Exception:
+      pass
+
   def _worker():
+    _sync_once()
     while True:
-      try:
-        ok, items, _ = fetch_sent_metar_from_web()
-        if ok:
-          for item in items:
-            log_metar_bulletin(
-                bulletin_ts=item["bulletin_ts"],
-                metar_code=item["sandi"],
-                wmo_bulletin=item["raw"],
-                sent_status=int(item.get("sent_status", 1)),
-                station_icao=item.get("station_icao", "WAGB"),
-            )
-      except Exception:
-        pass
-      time.sleep(interval_seconds)
+      now = time.time()
+      next_slot = (
+          int((now - offset_seconds) // interval_seconds) + 1
+      ) * interval_seconds + offset_seconds
+      if next_slot - now < 2.0:
+        next_slot += interval_seconds
+      time.sleep(next_slot - now)
+      _sync_once()
 
   t = threading.Thread(target=_worker, daemon=True)
   t.start()
   return t
 
-start_metar_auto_sync(900)
+
+start_metar_auto_sync(interval_seconds=900, offset_seconds=15)
 
 # --- SIDEBAR: AUTHORIZATION ---
 st.sidebar.header("Station Authorization")

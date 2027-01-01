@@ -148,6 +148,12 @@ def get_db_connection(
     conn.close()
 
 
+def _normalize_metar_source(source: Optional[str]) -> str:
+  """Normalizes METAR log source to 'web' or 'local'."""
+  val = (source or "local").strip().lower()
+  return "web" if val in ("web", "sync", "remote") else "local"
+
+
 def init_db(db_path: str = DB_PATH, force: bool = False) -> None:
   """Initializes database tables, migrations, and performance indexes."""
   global _DB_INITIALIZED
@@ -166,7 +172,7 @@ def init_db(db_path: str = DB_PATH, force: bool = False) -> None:
           f"CREATE TABLE IF NOT EXISTS me48_observations (\n    {columns_sql}\n)"
       )
 
-      # 2. Dynamic Migration
+      # 2. Dynamic Migration (ME-48)
       existing_cols = {
           row[1]
           for row in cursor.execute(
@@ -192,7 +198,7 @@ def init_db(db_path: str = DB_PATH, force: bool = False) -> None:
                 )
             """)
 
-      # 4. METAR Dissemination Logs (tracks :30, :00, and SPECI broadcasts)
+      # 4. METAR Dissemination Logs (tracks :30, :00, SPECI, and web syncs)
       cursor.execute("""
                 CREATE TABLE IF NOT EXISTS metar_logs (
                     bulletin_timestamp TEXT PRIMARY KEY,
@@ -200,11 +206,38 @@ def init_db(db_path: str = DB_PATH, force: bool = False) -> None:
                     metar_code TEXT,
                     wmo_bulletin TEXT,
                     sent_to_gts INTEGER DEFAULT 0,
+                    source TEXT DEFAULT 'local',
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
 
-      # 5. Performance Indexes
+      # 5. Dynamic Migration & Backfill (metar_logs.source)
+      metar_cols = {
+          row[1]
+          for row in cursor.execute("PRAGMA table_info(metar_logs)").fetchall()
+      }
+      if "source" not in metar_cols:
+        cursor.execute(
+            "ALTER TABLE metar_logs ADD COLUMN source TEXT DEFAULT 'local'"
+        )
+        cursor.execute("""
+                    UPDATE metar_logs
+                    SET source = CASE
+                        WHEN UPPER(COALESCE(wmo_bulletin, '')) LIKE '%[WEB]%'
+                          OR UPPER(COALESCE(wmo_bulletin, '')) LIKE '%STAMET-BERINGIN%'
+                          OR UPPER(COALESCE(wmo_bulletin, '')) LIKE '%SOURCE=WEB%'
+                          OR (
+                              UPPER(COALESCE(wmo_bulletin, '')) LIKE '%SAID40%'
+                              AND UPPER(COALESCE(metar_code, '')) LIKE '%NOSIG=%'
+                              AND INSTR(COALESCE(wmo_bulletin, ''), CHAR(10)) > 0
+                          )
+                        THEN 'web'
+                        ELSE 'local'
+                    END
+                    WHERE source IS NULL OR source = ''
+                """)
+
+      # 6. Performance Indexes
       cursor.execute("""
                 CREATE INDEX IF NOT EXISTS idx_me48_timestamp 
                 ON me48_observations (data_timestamp DESC);
@@ -212,6 +245,10 @@ def init_db(db_path: str = DB_PATH, force: bool = False) -> None:
       cursor.execute("""
                 CREATE INDEX IF NOT EXISTS idx_metar_timestamp 
                 ON metar_logs (bulletin_timestamp DESC);
+            """)
+      cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_metar_source 
+                ON metar_logs (source);
             """)
 
   _DB_INITIALIZED = True
@@ -308,30 +345,50 @@ def log_metar_bulletin(
     wmo_bulletin: str,
     sent_status: int = 1,
     station_icao: str = "WAGB",
+    source: str = "local",
     db_path: str = DB_PATH,
 ) -> None:
-  """Stores transmitted METAR bulletins (both :00 and :30) for auditing."""
+  """Stores transmitted/synced METAR bulletins for auditing with source tag."""
   init_db(db_path)
+  norm_source = _normalize_metar_source(source)
+
   query = """
-        INSERT OR REPLACE INTO metar_logs (
-            bulletin_timestamp, station_icao, metar_code, wmo_bulletin, sent_to_gts
-        ) VALUES (?, ?, ?, ?, ?)
+        INSERT INTO metar_logs (
+            bulletin_timestamp, station_icao, metar_code, wmo_bulletin, sent_to_gts, source
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(bulletin_timestamp) DO UPDATE SET
+            station_icao = excluded.station_icao,
+            metar_code = excluded.metar_code,
+            wmo_bulletin = excluded.wmo_bulletin,
+            sent_to_gts = excluded.sent_to_gts,
+            source = CASE
+                WHEN excluded.source = 'web' THEN 'web'
+                ELSE COALESCE(metar_logs.source, excluded.source)
+            END
     """
   with get_db_connection(db_path) as conn:
     with conn:
       conn.execute(
           query,
-          (bulletin_ts, station_icao, metar_code, wmo_bulletin, sent_status),
+          (
+              bulletin_ts,
+              station_icao,
+              metar_code,
+              wmo_bulletin,
+              sent_status,
+              norm_source,
+          ),
       )
 
 
 def get_metar_records(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
+    source: Optional[str] = None,
     limit: Optional[int] = None,
     db_path: str = DB_PATH,
 ) -> pd.DataFrame:
-  """Queries historical METAR dissemination logs (:00, :30, and SPECI)."""
+  """Queries historical METAR dissemination logs (:00, :30, SPECI, and source)."""
   init_db(db_path)
 
   query = """
@@ -340,12 +397,13 @@ def get_metar_records(
             station_icao,
             metar_code,
             sent_to_gts,
+            COALESCE(NULLIF(source, ''), 'local') AS source,
             wmo_bulletin,
             created_at
         FROM metar_logs
     """
   conditions = []
-  params = []
+  params: List[Any] = []
 
   if start_date:
     conditions.append("date(bulletin_timestamp) >= date(?)")
@@ -353,6 +411,9 @@ def get_metar_records(
   if end_date:
     conditions.append("date(bulletin_timestamp) <= date(?)")
     params.append(end_date)
+  if source and source.lower() != "all":
+    conditions.append("COALESCE(NULLIF(source, ''), 'local') = ?")
+    params.append(_normalize_metar_source(source))
 
   if conditions:
     query += " WHERE " + " AND ".join(conditions)
