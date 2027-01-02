@@ -5,6 +5,7 @@ rekapitulasi Fklim 71, sandi CLIMAT, serta pelaporan klimatologi (ACS & F-Met).
 """
 
 from datetime import datetime
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -107,9 +108,11 @@ def _format_metar_source_label(source_val: object, row: pd.Series) -> str:
   return "🖥️ Lokal / Inputan"
 
 
-def _enrich_me48_preview(df: pd.DataFrame) -> pd.DataFrame:
-  """Melengkapi Td/RH kosong dan merapikan kolom preview ME-48."""
+def _enrich_me48_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+  """Melengkapi kolom turunan Td/RH kosong pada DataFrame ME-48."""
   out = df.copy()
+  if out.empty:
+    return out
 
   tt = pd.to_numeric(out.get("temp_drybulb_c_tttttt"), errors="coerce")
   tw = pd.to_numeric(out.get("temp_wetbulb_c"), errors="coerce")
@@ -139,6 +142,14 @@ def _enrich_me48_preview(df: pd.DataFrame) -> pd.DataFrame:
 
   out["temp_dewpoint_c_tdtdtd"] = td_col
   out["relative_humidity_pc"] = rh_col
+  return out
+
+
+def _enrich_me48_preview(df: pd.DataFrame) -> pd.DataFrame:
+  """Merapikan kolom preview ME-48 untuk ditampilkan di st.dataframe."""
+  out = _enrich_me48_dataframe(df)
+  if out.empty:
+    return out
 
   if "synced_to_bmkg" in out.columns:
     out["synced_to_bmkg"] = out["synced_to_bmkg"].map(
@@ -155,6 +166,207 @@ def _format_synop_hour_badge(ts_val: object) -> str:
   if hh in PRIMARY_SYNOP_HOURS:
     return f"Jam Sinoptik ({hh} UTC)"
   return f"Jam Antara ({hh or '--'} UTC)"
+
+
+def _format_extreme_point(
+    df_win: pd.DataFrame, col: str, unit: str = "", mode: str = "max"
+) -> tuple[str, str]:
+  """Mengembalikan (nilai_terformat, keterangan_waktu) untuk nilai ekstrem."""
+  if col not in df_win.columns:
+    return "-", "data tidak tersedia"
+  series = pd.to_numeric(df_win[col], errors="coerce").dropna()
+  if series.empty:
+    return "-", "data tidak tersedia"
+
+  idx = series.idxmax() if mode == "max" else series.idxmin()
+  val = float(series.loc[idx])
+  ts_raw = df_win.loc[idx].get("ts_plot")
+  if pd.notna(ts_raw):
+    ts_label = f"{pd.Timestamp(ts_raw).strftime('%d %b %H:%M')} UTC"
+  else:
+    ts_label = str(df_win.loc[idx].get("data_timestamp") or "-")
+  return f"{val:.1f}{unit}", f"pukul {ts_label}"
+
+
+def _render_recent_monitoring_charts(
+    df_all: pd.DataFrame, hours_window: int
+) -> None:
+  """Merender ringkasan ekstrem & grafik monitoring beberapa jam terakhir."""
+  st.markdown("##### 2b. Monitoring Grafik Beberapa Jam Terakhir")
+
+  df_mon = _enrich_me48_dataframe(df_all)
+  df_mon["ts_plot"] = pd.to_datetime(
+      df_mon["data_timestamp"], utc=True, errors="coerce"
+  )
+  df_mon = df_mon.dropna(subset=["ts_plot"]).sort_values("ts_plot")
+
+  if df_mon.empty:
+    st.info("Belum ada timestamp valid untuk menampilkan grafik monitoring.")
+    return
+
+  latest_ts = df_mon["ts_plot"].max()
+  cutoff = latest_ts - pd.Timedelta(hours=hours_window)
+  df_win = df_mon[df_mon["ts_plot"] >= cutoff].copy()
+
+  if df_win.empty:
+    st.info(f"Tidak ada rekaman pada rentang {hours_window} jam terakhir.")
+    return
+
+  # Hitung suhu max/min (utamakan TT observasi; jika Tx/Tn tersedia, tampilkan juga di caption)
+  tt_series = pd.to_numeric(
+      df_win.get("temp_drybulb_c_tttttt"), errors="coerce"
+  )
+  tx_val, tx_time = _format_extreme_point(
+      df_win, "temp_drybulb_c_tttttt", " °C", mode="max"
+  )
+  tn_val, tn_time = _format_extreme_point(
+      df_win, "temp_drybulb_c_tttttt", " °C", mode="min"
+  )
+
+  qff_series = pd.to_numeric(
+      df_win.get("pressure_qff_mb_derived"), errors="coerce"
+  ).dropna()
+  qff_range = (
+      f"{qff_series.min():.1f}–{qff_series.max():.1f} mb"
+      if not qff_series.empty
+      else "-"
+  )
+
+  rh_series = pd.to_numeric(
+      df_win.get("relative_humidity_pc"), errors="coerce"
+  ).dropna()
+  rh_avg = f"{rh_series.mean():.0f}%" if not rh_series.empty else "-"
+
+  rain_series = pd.to_numeric(
+      df_win.get("rainfall_last_mm"), errors="coerce"
+  ).fillna(0.0)
+  rain_sum = f"{rain_series.sum():.1f} mm"
+
+  wind_series = pd.to_numeric(
+      df_win.get("wind_speed_ff"), errors="coerce"
+  ).dropna()
+  wind_max = f"{wind_series.max():.0f} kt" if not wind_series.empty else "-"
+
+  k1, k2, k3, k4, k5 = st.columns(5)
+  k1.metric("Suhu Maks (TT)", tx_val, tx_time, delta_color="off")
+  k2.metric("Suhu Min (TT)", tn_val, tn_time, delta_color="off")
+  k3.metric("Rentang QFF", qff_range, f"{len(df_win)} titik data", delta_color="off")
+  k4.metric("Rata-rata RH", rh_avg, f"Hujan: {rain_sum}", delta_color="off")
+  k5.metric("Angin Maks", wind_max, f"Jendela {hours_window} jam", delta_color="off")
+
+  # Keterangan tambahan Tx/Tn tercatat ME-48 bila ada
+  tx_col = pd.to_numeric(df_win.get("temp_max_c_txtxtx"), errors="coerce").dropna()
+  tn_col = pd.to_numeric(df_win.get("temp_min_c_tntntn"), errors="coerce").dropna()
+  notes = [
+      f"Acuan jendela: `{cutoff.strftime('%Y-%m-%d %H:%M UTC')}` s/d `{latest_ts.strftime('%Y-%m-%d %H:%M UTC')}`."
+  ]
+  if not tx_col.empty:
+    notes.append(f"Tx ME-48 maks: `{tx_col.max():.1f} °C`.")
+  if not tn_col.empty:
+    notes.append(f"Tn ME-48 min: `{tn_col.min():.1f} °C`.")
+  st.caption(" ".join(notes))
+
+  # Grafik 2x2 untuk monitoring cepat
+  fig, axes = plt.subplots(2, 2, figsize=(13, 6.8), sharex=True)
+  fig.patch.set_alpha(0.0)
+  x = df_win["ts_plot"]
+
+  # 1. Suhu TT & Td + Penanda Maks/Min
+  ax = axes[0, 0]
+  td_series = pd.to_numeric(df_win.get("temp_dewpoint_c_tdtdtd"), errors="coerce")
+  ax.plot(x, tt_series, marker="o", markersize=4, linewidth=1.8, label="TT (°C)")
+  if not td_series.dropna().empty:
+    ax.plot(
+        x,
+        td_series,
+        linestyle="--",
+        marker=".",
+        markersize=3,
+        linewidth=1.3,
+        label="Td (°C)",
+    )
+  valid_tt = tt_series.dropna()
+  if not valid_tt.empty:
+    idx_max = valid_tt.idxmax()
+    idx_min = valid_tt.idxmin()
+    ax.scatter(
+        [df_win.loc[idx_max, "ts_plot"]],
+        [valid_tt.loc[idx_max]],
+        zorder=5,
+        label=f"Maks {valid_tt.loc[idx_max]:.1f}°C",
+    )
+    ax.scatter(
+        [df_win.loc[idx_min, "ts_plot"]],
+        [valid_tt.loc[idx_min]],
+        marker="v",
+        zorder=5,
+        label=f"Min {valid_tt.loc[idx_min]:.1f}°C",
+    )
+  ax.set_title("Suhu Udara & Titik Embun")
+  ax.set_ylabel("°C")
+  ax.grid(True, linestyle=":", alpha=0.5)
+  ax.legend(loc="best", fontsize=8)
+
+  # 2. Tekanan QFF & QFE
+  ax = axes[0, 1]
+  qff_plot = pd.to_numeric(df_win.get("pressure_qff_mb_derived"), errors="coerce")
+  qfe_plot = pd.to_numeric(df_win.get("pressure_qfe_mb_derived"), errors="coerce")
+  if not qff_plot.dropna().empty:
+    ax.plot(x, qff_plot, marker="o", markersize=4, linewidth=1.8, label="QFF (mb)")
+  if not qfe_plot.dropna().empty:
+    ax.plot(
+        x,
+        qfe_plot,
+        linestyle="--",
+        marker=".",
+        markersize=3,
+        linewidth=1.3,
+        label="QFE (mb)",
+    )
+  ax.set_title("Tekanan Udara (QFF / QFE)")
+  ax.set_ylabel("mb")
+  ax.grid(True, linestyle=":", alpha=0.5)
+  if not qff_plot.dropna().empty or not qfe_plot.dropna().empty:
+    ax.legend(loc="best", fontsize=8)
+
+  # 3. Kelembapan (RH) & Hujan
+  ax = axes[1, 0]
+  rh_plot = pd.to_numeric(df_win.get("relative_humidity_pc"), errors="coerce")
+  if not rh_plot.dropna().empty:
+    ax.plot(x, rh_plot, marker="o", markersize=4, linewidth=1.8, label="RH (%)")
+  ax.set_ylim(0, 105)
+  ax.set_title("Kelembapan Relatif & Curah Hujan")
+  ax.set_ylabel("RH (%)")
+  ax.grid(True, linestyle=":", alpha=0.5)
+  ax_rain = ax.twinx()
+  ax_rain.bar(
+      x,
+      rain_series,
+      width=0.025,
+      alpha=0.35,
+      label="Hujan (mm)",
+  )
+  ax_rain.set_ylabel("Hujan (mm)")
+  ax.tick_params(axis="x", rotation=25)
+
+  # 4. Kecepatan Angin
+  ax = axes[1, 1]
+  wind_plot = pd.to_numeric(df_win.get("wind_speed_ff"), errors="coerce")
+  if not wind_plot.dropna().empty:
+    ax.plot(
+        x, wind_plot, marker="s", markersize=4, linewidth=1.8, label="Angin (kt)"
+    )
+  ax.set_title("Kecepatan Angin Permukaan")
+  ax.set_ylabel("knots")
+  ax.grid(True, linestyle=":", alpha=0.5)
+  ax.tick_params(axis="x", rotation=25)
+  if not wind_plot.dropna().empty:
+    ax.legend(loc="best", fontsize=8)
+
+  fig.autofmt_xdate(rotation=25)
+  plt.tight_layout()
+  st.pyplot(fig, use_container_width=True)
+  plt.close(fig)
 
 
 # ==============================================================================
@@ -222,7 +434,7 @@ def render_data_manager():
     st.divider()
     st.markdown("##### 2. Filter & Ekspor Riwayat Observasi")
 
-    col_f1, col_f2, col_f3, col_f4 = st.columns([1, 1, 1.2, 1])
+    col_f1, col_f2, col_f3, col_f4, col_f5 = st.columns([1, 1, 1.2, 1, 1])
     with col_f1:
       start_date = st.date_input(
           "Mulai Tanggal", value=today.replace(day=1), key="m48_sdate"
@@ -240,6 +452,14 @@ def render_data_manager():
           "Urutan Waktu",
           ["Terbaru ke Terlama (DESC)", "Terlama ke Terbaru (ASC)"],
           key="m48_sort",
+      )
+    with col_f5:
+      monitor_hours = st.selectbox(
+          "Jendela Grafik",
+          [6, 12, 24, 48, 72],
+          index=2,
+          format_func=lambda h: f"{h} Jam Terakhir",
+          key="m48_mon_hours",
       )
 
     df_filtered = get_historical_records(
@@ -315,6 +535,11 @@ def render_data_manager():
     col_r2.metric("Akumulasi 12 Jam Terakhir", f"{rain_12h:.1f} mm")
     col_r3.metric("Akumulasi 24 Jam Terakhir", f"{rain_24h:.1f} mm")
 
+    st.divider()
+    _render_recent_monitoring_charts(df_all, monitor_hours)
+
+    st.divider()
+    st.markdown("##### 3. Tabel Pratinjau Parameter ME-48")
     st.dataframe(
         _enrich_me48_preview(df_filtered),
         use_container_width=True,
