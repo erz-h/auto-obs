@@ -30,7 +30,11 @@ from dict import (
     PAST_WEATHER_W,
     PRESENT_WEATHER_WW,
 )
-from metar import convert_synop_to_metar_peraturan, get_safe_metar_iso_timestamp
+from metar import (
+    build_cloud_layers_from_payload,
+    convert_synop_to_metar_peraturan,
+    get_safe_metar_iso_timestamp,
+)
 from weather_utils import (
     apply_sky_condition_rules,
     compute_psychrometric_rh,
@@ -919,13 +923,18 @@ def render_tab_input(req_headers: dict):
     )
 
     vis_m = normalize_visibility_meters(visibility)
-    metar_layers = parse_metar_cloud_layers(
-        cloud_cover_oktas_m,
-        cloud_vertical_vis,
-        cloud_low_cover_1,
-        cloud_low_base_1,
-        cloud_low_type_1,
-    )
+    if str(cloud_cover_oktas_m or "").strip() in ("/", "9"):
+      metar_layers = parse_metar_cloud_layers(
+          cloud_cover_oktas_m,
+          cloud_vertical_vis,
+          cloud_low_cover_1,
+          cloud_low_base_1,
+          cloud_low_type_1,
+      )
+    elif str(cloud_cover_oktas_m or "").strip() in ("", "0", "0.0"):
+      metar_layers = []
+    else:
+      metar_layers = build_cloud_layers_from_payload(payload)
 
     try:
       raw_metar, wmo_bulletin = convert_synop_to_metar_peraturan(
@@ -942,6 +951,7 @@ def render_tab_input(req_headers: dict):
           cloud_layers=metar_layers,
           station_icao="WAGB",
       )
+      
     except Exception as err:
       raw_metar, wmo_bulletin = "", f"Gagal generate METAR: {err}"
 

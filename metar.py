@@ -1,7 +1,7 @@
 from datetime import date, datetime, timezone
 import math
 import re
-from typing import Any, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 
 # =============================================================================
@@ -97,6 +97,8 @@ def convert_ww_to_metar(
     return "MIFG"  # Shallow fog
   if wx_code == 13:
     return "VCTS"  # Distant lightning
+  if wx_code in [14, 15, 16]:
+    return "VCSH"  # Showers in vicinity / distance
   if wx_code == 17:
     return "TS"  # Thunder heard, no precipitation at station
   if wx_code == 18:
@@ -111,7 +113,7 @@ def convert_ww_to_metar(
       22: "RESN",
       23: "RERASN",
       24: "REFZRA",
-      25: "RESHRA",
+      25: "RESH",
       26: "RESHSN",
       27: "REGR",
       28: "REFG",
@@ -175,12 +177,8 @@ def convert_ww_to_metar(
     return "PL"
 
   # 80 - 90: Showers
-  if wx_code == 80:
-    return "-SHRA"
-  if wx_code == 81:
-    return "SHRA"
-  if wx_code == 82:
-    return "+SHRA"
+  if wx_code in [80, 81, 82]:
+    return "SH"
   if wx_code in [83, 84]:
     return "-SHRASN" if wx_code == 83 else "+SHRASN"
   if wx_code in [85, 86]:
@@ -209,6 +207,32 @@ def convert_ww_to_metar(
     return "+TSGR"  # Severe TS with hail
 
   return ""
+
+
+def build_cloud_layers_from_payload(
+    payload: Dict[str, Any],
+) -> List[Tuple[int, float, Any]]:
+  """Merakit daftar lapisan awan rendah (cloud_low_1..3) dari dict ME-48."""
+  layers: List[Tuple[int, float, Any]] = []
+  for i in range(1, 4):
+    cov = _safe_int(payload.get(f"cloud_low_cover_{i}"))
+    base = _safe_float(payload.get(f"cloud_low_base_{i}"))
+    ctype = payload.get(f"cloud_low_type_{i}")
+    if cov is not None and cov > 0 and base is not None:
+      layers.append((cov, base, ctype))
+  return layers
+
+
+def _parse_cloud_height_ft(layer: Union[Tuple[Any, Any, Any], str]) -> float:
+  """Ekstrak perkiraan ketinggian dasar awan (ratusan kaki) untuk pengurutan."""
+  if isinstance(layer, str):
+    m = re.search(r"(?:FEW|SCT|BKN|OVC|VV)(\d{3})", layer.strip().upper())
+    return float(int(m.group(1))) if m else 9999.0
+  if isinstance(layer, (list, tuple)) and len(layer) >= 2:
+    h_m = _safe_float(layer[1])
+    if h_m is not None:
+      return (h_m * 3.28084) / 100.0
+  return 9999.0
 
 
 def convert_synop_to_metar_peraturan(
@@ -280,8 +304,9 @@ def convert_synop_to_metar_peraturan(
   # 5. Cloud Layers / Vertical Visibility (Section A.10)
   cloud_tokens = []
   if cloud_layers:
-    for layer in cloud_layers:
-      # Direct string tokens (e.g., 'VV003', 'FEW015CB', 'NSC')
+    sorted_layers = sorted(cloud_layers, key=_parse_cloud_height_ft)
+    for layer in sorted_layers:
+      # Direct string tokens (e.g., 'VV003', 'FEW012CB SCT013', 'NSC')
       if isinstance(layer, str):
         if layer.strip():
           cloud_tokens.append(layer.strip())
@@ -369,7 +394,7 @@ translate_ww_to_metar = convert_ww_to_metar
 
 
 def get_safe_metar_iso_timestamp(
-    metar_text: str, obs_date_obj: datetime.date
+    metar_text: str, obs_date_obj: date
 ) -> str:
   match = re.search(r"\b(\d{2})(\d{2})(\d{2})Z\b", metar_text)
   if not match:

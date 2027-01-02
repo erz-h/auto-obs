@@ -177,7 +177,7 @@ with st.sidebar:
     st.warning(f"Gagal memuat preview model: {e}")
 
 # --- MAIN TABS ---
-st.title("Stasiun Meteorologi WAGB (96655) - Muara Teweh")
+st.title("Stasiun Meteorologi WAGB (96595) - Muara Teweh")
 
 tab_input, tab_autopilot, tab_evap, tab_db_reports = st.tabs([
     "📝 Input Manual (ME-48 / SYNOP)",

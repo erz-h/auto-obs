@@ -43,7 +43,12 @@ def normalize_visibility_meters(visibility_val) -> float:
 
 
 def parse_metar_cloud_layers(
-    cloud_cover_oktas, vertical_vis, low_cover_1, low_base_1, low_type_1
+    cloud_cover_oktas,
+    vertical_vis,
+    low_cover_1,
+    low_base_1,
+    low_type_1,
+    extra_layers=None,
 ) -> list:
   """Builds layer tuples or vertical visibility codes for METAR generation."""
   layers = []
@@ -55,14 +60,31 @@ def parse_metar_cloud_layers(
       layers.append(f"VV{int(math.ceil(vv_ft / 100.0)):03d}")
     else:
       layers.append("VV///")
-  elif c_ok not in ("", "0", "0.0"):
-    if low_cover_1 is not None and low_base_1 is not None:
-      try:
-        ok_val = int(str(low_cover_1).strip())
-        if ok_val > 0:
-          layers.append((ok_val, float(low_base_1), low_type_1))
-      except (ValueError, TypeError):
-        pass
+    return layers
+
+  if c_ok in ("", "0", "0.0"):
+    return layers
+
+  def _append_layer(cov, base, ctype):
+    if cov is None or base is None:
+      return
+    cov_s = str(cov).strip()
+    base_s = str(base).strip()
+    if cov_s in ("", "None", "/") or base_s in ("", "None", "/"):
+      return
+    try:
+      ok_val = int(float(cov_s))
+      if ok_val > 0:
+        layers.append((ok_val, float(base_s), ctype))
+    except (ValueError, TypeError):
+      pass
+
+  _append_layer(low_cover_1, low_base_1, low_type_1)
+
+  if extra_layers:
+    for item in extra_layers:
+      if isinstance(item, (list, tuple)) and len(item) >= 3:
+        _append_layer(item[0], item[1], item[2])
 
   return layers
 
